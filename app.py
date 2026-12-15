@@ -1,6 +1,6 @@
 import streamlit as st
 import pandas as pd
-from datetime import datetime, date
+from datetime import datetime, date, time
 import plotly.express as px
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
@@ -30,23 +30,49 @@ db_connected = True if sheet else False
 if not db_connected:
     st.error("資料庫連線失敗，請檢查 GCP 金鑰或試算表名稱設定。")
 
-# 讀取雲端資料函數
+# 讀取雲端資料函數 (附帶原始 Google Sheet 列號，供修改與刪除使用)
 def fetch_data():
     if db_connected:
         try:
             records = sheet.get_all_records()
             if records:
-                return pd.DataFrame(records)
+                df = pd.DataFrame(records)
+                # Google Sheet 第 1 列為標題，資料從第 2 列開始
+                df['_sheet_row'] = range(2, len(df) + 2)
+                return df
             else:
                 return pd.DataFrame(columns=[
                     '日期', '設備類別', '設備名稱', '作業類型', '產品名稱', 
                     '開始時間', '結束時間', '實際花費時間(H)', '實際生產數量(瓶)', 
                     '單瓶容量(ml/g)', '調配(生產)噸數(T)',
-                    '設備標準產能(瓶/H)', '設備稼動效率(%)', '產品產出率(%)', '殺菌後成品量(L)', '備註'
+                    '設備標準產能(瓶/H)', '設備稼動效率(%)', '產品產出率(%)', '殺菌後成品量(L)', '備註', '_sheet_row'
                 ])
         except Exception as e:
             st.warning(f"讀取資料異常: {e}")
     return pd.DataFrame()
+
+# 輔助函數：安全解析時間字串
+def parse_time_safe(t_str):
+    t_str = str(t_str).strip()
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            return datetime.strptime(t_str, fmt).time()
+        except ValueError:
+            continue
+    return time(8, 0, 0)
+
+# 輔助函數：安全解析數值
+def parse_int_safe(val, default=0):
+    try:
+        return int(float(val))
+    except (ValueError, TypeError):
+        return default
+
+def parse_float_safe(val, default=0.0):
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
 
 # --- 清單常數定義 ---
 STERILIZERS = [
@@ -64,6 +90,14 @@ STERILIZER_CAPACITY = {
 LINES = ["TR/G7", "TR/7", "PE", "PP"]
 
 EQUIPMENT_ORDER = STERILIZERS + LINES
+
+STERILIZER_TASKS = [
+    "產品殺菌作業", "設備蒸汽殺菌", "設備CIP清洗", "機台維修", "待料停機", "中午用餐"
+]
+
+LINE_TASKS = [
+    "產品生產", "設備蒸汽殺菌", "設備CIP清洗", "機台維修", "換線作業停機 1837-946", "待料停機", "中午用餐", "滅菌釜---產品殺菌"
+]
 
 PRODUCTS = [
     "台牧-生乳---殺菌", "雲乳-純濃鮮乳", "台牧-茶の魔手專用", "台牧-六甲田莊鮮乳", 
@@ -86,8 +120,57 @@ PRODUCTS = [
     "久津-波蜜鮮採果園柳橙汁 TR900", "久津-波蜜鮮採果園紅心芭樂綜合果汁---殺菌", "久津-波蜜鮮採果園紅心芭樂綜合果汁 TR900", "久津-波蜜鮮採果園紅心芭樂綜合果汁 TR400",
 ]
 
+# 共用計算與組裝列資料函數 (新增與修改共用，確保公式 100% 一致)
+def build_record_row(rec_date, equip_type, selected_equip, task_type, selected_product,
+                     start_time, end_time, bottle_count, bottle_weight, standard_rate, batch_tons, remarks):
+    t1 = datetime.combine(rec_date, start_time)
+    t2 = datetime.combine(rec_date, end_time)
+    
+    total_seconds = (t2 - t1).total_seconds()
+    actual_hours = total_seconds / 3600.0
+    
+    sterilized_volume = 0.0
+    performance_rate = 0.0
+    yield_rate = 0.0
+    
+    if equip_type == "殺菌機" and task_type == "產品殺菌作業":
+        if total_seconds > 0 and standard_rate > 0:
+            capacity_per_second = standard_rate / 3600.0
+            sterilized_volume = total_seconds * capacity_per_second
+
+    is_line_prod = (equip_type == "生產線" and task_type in ["產品生產", "滅菌釜---產品殺菌"])
+    if is_line_prod:
+        if actual_hours > 0 and standard_rate > 0:
+            theoretical_output = standard_rate * actual_hours
+            performance_rate = (bottle_count / theoretical_output) * 100
+            
+        if batch_tons > 0:
+            actual_tons_filled = (bottle_count * bottle_weight) / 1000000
+            yield_rate = (actual_tons_filled / batch_tons) * 100
+    
+    time_format = "%H:%M:%S" if equip_type == "殺菌機" else "%H:%M"
+
+    return [
+        rec_date.strftime("%Y-%m-%d"), 
+        equip_type,
+        selected_equip, 
+        task_type,
+        selected_product,
+        start_time.strftime(time_format), 
+        end_time.strftime(time_format),
+        round(actual_hours, 4), 
+        bottle_count if is_line_prod else "-", 
+        bottle_weight if is_line_prod else "-",
+        round(batch_tons, 2) if is_line_prod else "-",
+        standard_rate, 
+        f"{round(performance_rate, 1)}%" if is_line_prod else "-",
+        f"{round(yield_rate, 1)}%" if is_line_prod else "-",
+        round(sterilized_volume, 2) if (equip_type == "殺菌機" and task_type == "產品殺菌作業") else "-", 
+        remarks  
+    ]
+
 # 🌟 建立分頁介面 (Tabs)
-tab_input, tab_dashboard = st.tabs(["📝 現場紀錄輸入區", "📊 產線戰情可視化"])
+tab_input, tab_dashboard, tab_edit = st.tabs(["📝 現場紀錄輸入區", "📊 產線戰情可視化", "✏️ 紀錄修改 / 刪除"])
 
 # ==========================================
 # 分頁 1：現場紀錄輸入區
@@ -104,16 +187,11 @@ with tab_input:
     bottle_count = 0
     bottle_weight = 0
     standard_rate = 0
-    batch_tons = 0
-    performance_rate = 0.0
-    yield_rate = 0.0
+    batch_tons = 0.0
 
     if equip_type == "殺菌機":
         selected_equip = st.selectbox("殺菌機選擇", STERILIZERS)
-        task_type = st.radio(
-            "作業類型", 
-            ["產品殺菌作業", "設備蒸汽殺菌", "設備CIP清洗", "機台維修", "待料停機", "中午用餐"]
-        )
+        task_type = st.radio("作業類型", STERILIZER_TASKS)
         
         if task_type == "產品殺菌作業":
             selected_product = st.selectbox("產品名稱", PRODUCTS)
@@ -136,10 +214,7 @@ with tab_input:
 
     elif equip_type == "生產線":
         selected_equip = st.selectbox("生產線選擇", LINES)
-        task_type = st.radio(
-            "作業類型", 
-            ["產品生產", "設備蒸汽殺菌", "設備CIP清洗", "機台維修", "換線作業停機 1837-946", "待料停機", "中午用餐", "滅菌釜---產品殺菌"]
-        )
+        task_type = st.radio("作業類型", LINE_TASKS)
         is_production = (task_type in ["產品生產", "滅菌釜---產品殺菌"])
 
         if is_production:
@@ -181,52 +256,13 @@ with tab_input:
         elif not db_connected:
             st.error("資料庫未連線，無法寫入。")
         else:
-            t1 = datetime.combine(today, start_time)
-            t2 = datetime.combine(today, end_time)
-            
-            total_seconds = (t2 - t1).total_seconds()
-            actual_hours = total_seconds / 3600.0
-            
-            sterilized_volume = 0.0
-            
-            if equip_type == "殺菌機" and task_type == "產品殺菌作業":
-                if total_seconds > 0 and standard_rate > 0:
-                    capacity_per_second = standard_rate / 3600.0
-                    sterilized_volume = total_seconds * capacity_per_second
-
-            if equip_type == "生產線" and task_type in ["產品生產", "滅菌釜---產品殺菌"]:
-                if actual_hours > 0 and standard_rate > 0:
-                    theoretical_output = standard_rate * actual_hours
-                    performance_rate = (bottle_count / theoretical_output) * 100
-                    
-                if batch_tons > 0:
-                    actual_tons_filled = (bottle_count * bottle_weight) / 1000000
-                    yield_rate = (actual_tons_filled / batch_tons) * 100
-            
-            time_format = "%H:%M:%S" if equip_type == "殺菌機" else "%H:%M"
-
-            new_row = [
-                today.strftime("%Y-%m-%d"), 
-                equip_type,
-                selected_equip, 
-                task_type,
-                selected_product,
-                start_time.strftime(time_format), 
-                end_time.strftime(time_format),
-                round(actual_hours, 4), 
-                bottle_count if equip_type == "生產線" and task_type in ["產品生產", "滅菌釜---產品殺菌"] else "-", 
-                bottle_weight if equip_type == "生產線" and task_type in ["產品生產", "滅菌釜---產品殺菌"] else "-",
-                round(batch_tons, 2) if equip_type == "生產線" and task_type in ["產品生產", "滅菌釜---產品殺菌"] else "-",
-                standard_rate, 
-                f"{round(performance_rate, 1)}%" if equip_type == "生產線" and task_type in ["產品生產", "滅菌釜---產品殺菌"] else "-",
-                f"{round(yield_rate, 1)}%" if equip_type == "生產線" and task_type in ["產品生產", "滅菌釜---產品殺菌"] else "-",
-                round(sterilized_volume, 2) if equip_type == "殺菌機" and task_type == "產品殺菌作業" else "-", 
-                remarks  
-            ]
-            
+            new_row = build_record_row(
+                today, equip_type, selected_equip, task_type, selected_product,
+                start_time, end_time, bottle_count, bottle_weight, standard_rate, batch_tons, remarks
+            )
             try:
                 sheet.append_row(new_row)
-                st.success(f"成功寫入雲端資料庫！")
+                st.success("成功寫入雲端資料庫！")
                 st.rerun() 
             except Exception as e:
                 st.error(f"寫入失敗: {e}")
@@ -398,12 +434,11 @@ with tab_dashboard:
                 fixedrange=True    
             )
             
-            # 🌟 破解隱形區塊的魔法：為所有色塊加上「黑色邊框」
             fig.update_traces(
                 textposition='inside', 
                 insidetextanchor='middle',
-                marker_line_color='black', # 加上明顯的黑色邊框
-                marker_line_width=1.5      # 邊框粗細
+                marker_line_color='black',
+                marker_line_width=1.5
             )
             
             fig.update_layout(
@@ -479,7 +514,7 @@ with tab_dashboard:
             else:
                 st.write("- ✅ **停機與異常統計**：今日無記錄換線、機台維修或待料停機狀況。")
                 
-            # 🌟 --- 新增：物料追蹤與差異分析 (調配 ➔ 殺菌 ➔ 充填) ---
+            # --- 物料追蹤與差異分析 (調配 ➔ 殺菌 ➔ 充填) ---
             st.markdown("---")
             st.markdown("#### 💧 產品製程物料追蹤與損耗差異分析 (調配 ➔ 殺菌 ➔ 充填)")
             
@@ -568,4 +603,199 @@ with tab_dashboard:
     st.markdown("---")
     st.subheader(f"二、 {selected_date_str} 產線與殺菌設備運作紀錄表")
     if not df_display.empty and len(df_display) > 0:
-        st.dataframe(df_display, use_container_width=True)
+        # 隱藏內部用的 _sheet_row 欄位
+        display_cols = [c for c in df_display.columns if c not in ['_sheet_row', 'Start', 'Finish']]
+        st.dataframe(df_display[display_cols], use_container_width=True)
+
+# ==========================================
+# 分頁 3：紀錄修改 / 刪除
+# ==========================================
+with tab_edit:
+    st.header("✏️ 歷史紀錄修改與刪除")
+    st.caption("選擇日期與單筆紀錄後，可直接修改參數（系統將自動重算時間、稼動率與產出率）或刪除誤植資料。")
+
+    edit_query_date = st.date_input("1. 選擇要查詢 / 修改的日期", date.today(), key="edit_query_date")
+    edit_date_str = edit_query_date.strftime("%Y-%m-%d")
+
+    df_all = fetch_data()
+
+    if df_all.empty or '日期' not in df_all.columns:
+        st.info("目前雲端資料庫中尚無任何紀錄。")
+    else:
+        df_day = df_all[df_all['日期'] == edit_date_str].copy()
+
+        if df_day.empty:
+            st.info(f"雲端資料庫中查無 {edit_date_str} 的紀錄，請切換其他日期。")
+        else:
+            # 建立下拉選單的選項標籤
+            record_options = {}
+            for _, row in df_day.iterrows():
+                r_num = int(row['_sheet_row'])
+                label = f"[第 {r_num} 列] {row['開始時間']}~{row['結束時間']} | {row['設備名稱']} | {row['作業類型']} | {row['產品名稱']}"
+                record_options[label] = row
+
+            selected_label = st.selectbox(
+                f"2. 請選擇要修改或刪除的紀錄 (共 {len(df_day)} 筆)",
+                list(record_options.keys()),
+                key=f"select_record_{edit_date_str}"
+            )
+
+            target_row = record_options[selected_label]
+            sheet_row_num = int(target_row['_sheet_row'])
+            k = f"edit_{sheet_row_num}"  # 唯一 key 前綴，確保切換紀錄時表單數值同步更新
+
+            st.markdown("---")
+            st.subheader(f"正在編輯：試算表第 {sheet_row_num} 列")
+
+            # 載入既有值
+            orig_date = pd.to_datetime(target_row['日期']).date()
+            edit_rec_date = st.date_input("紀錄日期", value=orig_date, key=f"{k}_date")
+
+            orig_equip_type = target_row['設備類別'] if target_row['設備類別'] in ["殺菌機", "生產線"] else "殺菌機"
+            edit_equip_type = st.radio(
+                "作業對象類別", ["殺菌機", "生產線"],
+                index=["殺菌機", "生產線"].index(orig_equip_type),
+                key=f"{k}_equip_type"
+            )
+
+            edit_selected_equip = ""
+            edit_task_type = "-"
+            edit_selected_product = "-"
+            edit_bottle_count = 0
+            edit_bottle_weight = 0
+            edit_standard_rate = 0
+            edit_batch_tons = 0.0
+
+            orig_start = parse_time_safe(target_row['開始時間'])
+            orig_end = parse_time_safe(target_row['結束時間'])
+
+            if edit_equip_type == "殺菌機":
+                equip_list = STERILIZERS.copy()
+                if target_row['設備名稱'] not in equip_list and orig_equip_type == "殺菌機":
+                    equip_list.append(str(target_row['設備名稱']))
+                equip_idx = equip_list.index(target_row['設備名稱']) if target_row['設備名稱'] in equip_list else 0
+                edit_selected_equip = st.selectbox("殺菌機選擇", equip_list, index=equip_idx, key=f"{k}_ster_equip")
+
+                task_list = STERILIZER_TASKS.copy()
+                if target_row['作業類型'] not in task_list and orig_equip_type == "殺菌機":
+                    task_list.append(str(target_row['作業類型']))
+                task_idx = task_list.index(target_row['作業類型']) if target_row['作業類型'] in task_list else 0
+                edit_task_type = st.radio("作業類型", task_list, index=task_idx, key=f"{k}_ster_task")
+
+                if edit_task_type == "產品殺菌作業":
+                    prod_list = PRODUCTS.copy()
+                    if target_row['產品名稱'] not in prod_list and "非" not in str(target_row['產品名稱']):
+                        prod_list.append(str(target_row['產品名稱']))
+                    prod_idx = prod_list.index(target_row['產品名稱']) if target_row['產品名稱'] in prod_list else 0
+                    edit_selected_product = st.selectbox("產品名稱", prod_list, index=prod_idx, key=f"{k}_ster_prod")
+                else:
+                    edit_selected_product = "-- (非產品殺菌作業) --"
+
+                col1, col2 = st.columns(2)
+                with col1:
+                    edit_start_time = st.time_input("開始時間 (作業開始)", value=orig_start, step=1, key=f"{k}_ster_start")
+                with col2:
+                    edit_end_time = st.time_input("結束時間 (作業結束)", value=orig_end, step=1, key=f"{k}_ster_end")
+
+                capacity = STERILIZER_CAPACITY.get(edit_selected_equip, parse_int_safe(target_row['設備標準產能(瓶/H)'], 0))
+                st.text_input("設備能力 (L/H)", value=f"{capacity} L", disabled=True, key=f"{k}_ster_cap")
+                edit_standard_rate = capacity
+
+            elif edit_equip_type == "生產線":
+                equip_list = LINES.copy()
+                if target_row['設備名稱'] not in equip_list and orig_equip_type == "生產線":
+                    equip_list.append(str(target_row['設備名稱']))
+                equip_idx = equip_list.index(target_row['設備名稱']) if target_row['設備名稱'] in equip_list else 0
+                edit_selected_equip = st.selectbox("生產線選擇", equip_list, index=equip_idx, key=f"{k}_line_equip")
+
+                task_list = LINE_TASKS.copy()
+                if target_row['作業類型'] not in task_list and orig_equip_type == "生產線":
+                    task_list.append(str(target_row['作業類型']))
+                task_idx = task_list.index(target_row['作業類型']) if target_row['作業類型'] in task_list else 0
+                edit_task_type = st.radio("作業類型", task_list, index=task_idx, key=f"{k}_line_task")
+
+                is_edit_prod = (edit_task_type in ["產品生產", "滅菌釜---產品殺菌"])
+
+                if is_edit_prod:
+                    prod_list = PRODUCTS.copy()
+                    if target_row['產品名稱'] not in prod_list and "非" not in str(target_row['產品名稱']):
+                        prod_list.append(str(target_row['產品名稱']))
+                    prod_idx = prod_list.index(target_row['產品名稱']) if target_row['產品名稱'] in prod_list else 0
+                    edit_selected_product = st.selectbox("產品名稱", prod_list, index=prod_idx, key=f"{k}_line_prod")
+                else:
+                    edit_selected_product = "-- (非生產作業) --"
+
+                col1, col2 = st.columns(2)
+                with col1:
+                    edit_start_time = st.time_input("開始時間 (首件/作業開始)", value=orig_start, key=f"{k}_line_start")
+                with col2:
+                    edit_end_time = st.time_input("結束時間 (末件/作業結束)", value=orig_end, key=f"{k}_line_end")
+
+                if is_edit_prod:
+                    col3, col4 = st.columns(2)
+                    with col3:
+                        edit_bottle_count = st.number_input(
+                            "實際生產數量 (瓶)", min_value=0,
+                            value=parse_int_safe(target_row['實際生產數量(瓶)'], 5000), step=100, key=f"{k}_bottles"
+                        )
+                    with col4:
+                        edit_bottle_weight = st.number_input(
+                            "單瓶容量/重量 (ml/g)", min_value=0,
+                            value=parse_int_safe(target_row['單瓶容量(ml/g)'], 946), step=1, key=f"{k}_weight"
+                        )
+
+                    col5, col6 = st.columns(2)
+                    with col5:
+                        edit_standard_rate = st.number_input(
+                            "設備標準產能 (瓶/H)", min_value=1,
+                            value=max(1, parse_int_safe(target_row['設備標準產能(瓶/H)'], 6000)), step=100, key=f"{k}_rate"
+                        )
+                    with col6:
+                        edit_batch_tons = st.number_input(
+                            "調配(生產)噸數 (T)", min_value=0.0,
+                            value=parse_float_safe(target_row['調配(生產)噸數(T)'], 5.0), step=0.1, key=f"{k}_tons"
+                        )
+
+            edit_remarks = st.text_area(
+                "備註 (異常原因說明)",
+                value=str(target_row['備註']) if pd.notnull(target_row['備註']) else "",
+                key=f"{k}_remarks"
+            )
+
+            st.markdown("---")
+            btn_col1, btn_col2 = st.columns([2, 1])
+
+            with btn_col1:
+                if st.button("💾 儲存修改 (自動重算並更新)", type="primary", key=f"{k}_save_btn"):
+                    if edit_end_time <= edit_start_time:
+                        st.error("錯誤：結束時間不得早於或等於開始時間！")
+                    elif not db_connected:
+                        st.error("資料庫未連線，無法更新。")
+                    else:
+                        updated_row = build_record_row(
+                            edit_rec_date, edit_equip_type, edit_selected_equip, edit_task_type, edit_selected_product,
+                            edit_start_time, edit_end_time, edit_bottle_count, edit_bottle_weight,
+                            edit_standard_rate, edit_batch_tons, edit_remarks
+                        )
+                        try:
+                            cell_list = sheet.range(sheet_row_num, 1, sheet_row_num, len(updated_row))
+                            for cell, val in zip(cell_list, updated_row):
+                                cell.value = val
+                            sheet.update_cells(cell_list, value_input_option='USER_ENTERED')
+                            st.success(f"已成功更新第 {sheet_row_num} 列紀錄，並重新計算效能數據！")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"更新失敗: {e}")
+
+            with btn_col2:
+                confirm_delete = st.checkbox("確認要永久刪除此筆紀錄", key=f"{k}_confirm_del")
+                if st.button("🗑️ 刪除此筆紀錄", disabled=not confirm_delete, key=f"{k}_del_btn"):
+                    if not db_connected:
+                        st.error("資料庫未連線，無法刪除。")
+                    else:
+                        try:
+                            sheet.delete_rows(sheet_row_num)
+                            st.success(f"已永久刪除第 {sheet_row_num} 列紀錄！")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"刪除失敗: {e}")
