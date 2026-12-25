@@ -74,6 +74,36 @@ def parse_float_safe(val, default=0.0):
     except (ValueError, TypeError):
         return default
 
+# 輔助函數：計算扣除重疊停機時段後的淨時數(H)
+def calc_net_hours(start_dt, end_dt, intervals):
+    if pd.isna(start_dt) or pd.isna(end_dt) or end_dt <= start_dt:
+        return 0.0
+    total_sec = (end_dt - start_dt).total_seconds()
+    clipped = []
+    for i_s, i_e in intervals:
+        if pd.isna(i_s) or pd.isna(i_e):
+            continue
+        cs = max(start_dt, i_s)
+        ce = min(end_dt, i_e)
+        if cs < ce:
+            clipped.append((cs, ce))
+    if not clipped:
+        return total_sec / 3600.0
+    clipped.sort(key=lambda x: x[0])
+    merged = [clipped[0]]
+    for cs, ce in clipped[1:]:
+        prev_s, prev_e = merged[-1]
+        if cs <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, ce))
+        else:
+            merged.append((cs, ce))
+    deduct_sec = sum((ce - cs).total_seconds() for cs, ce in merged)
+    return max(0.0, (total_sec - deduct_sec) / 3600.0)
+
+# 輔助函數：轉成支援 Excel 中文的 CSV bytes
+def df_to_csv_bytes(df):
+    return df.to_csv(index=False).encode('utf-8-sig')
+
 # --- 清單常數定義 ---
 STERILIZERS = [
     "GEA 12噸板式殺菌機",
@@ -98,6 +128,10 @@ STERILIZER_TASKS = [
 LINE_TASKS = [
     "產品生產", "設備蒸汽殺菌", "設備CIP清洗", "機台維修", "換線作業停機 1837-946", "待料停機", "中午用餐", "滅菌釜---產品殺菌"
 ]
+
+ABNORMAL_DOWNTIME_TYPES = ["機台維修", "待料停機", "換線作業停機 1837-946"]
+PLANNED_DOWNTIME_TYPES = ["設備蒸汽殺菌", "設備CIP清洗", "中午用餐"]
+ALL_INTERRUPT_TYPES = ABNORMAL_DOWNTIME_TYPES + PLANNED_DOWNTIME_TYPES
 
 PRODUCTS = [
     "台牧-生乳---殺菌", "雲乳-純濃鮮乳", "台牧-茶の魔手專用", "台牧-六甲田莊鮮乳", 
@@ -170,7 +204,9 @@ def build_record_row(rec_date, equip_type, selected_equip, task_type, selected_p
     ]
 
 # 🌟 建立分頁介面 (Tabs)
-tab_input, tab_dashboard, tab_edit = st.tabs(["📝 現場紀錄輸入區", "📊 產線戰情可視化", "✏️ 紀錄修改 / 刪除"])
+tab_input, tab_dashboard, tab_edit, tab_monthly = st.tabs([
+    "📝 現場紀錄輸入區", "📊 產線戰情可視化", "✏️ 紀錄修改 / 刪除", "📅 月報統計分析"
+])
 
 # ==========================================
 # 分頁 1：現場紀錄輸入區
@@ -267,11 +303,14 @@ with tab_input:
             except Exception as e:
                 st.error(f"寫入失敗: {e}")
 
+# 統一讀取一次雲端資料，供分頁 2、3、4 共用（減少 API 呼叫次數）
+df_cloud = fetch_data()
+
 # ==========================================
 # 分頁 2：戰情看板與分析
 # ==========================================
 with tab_dashboard:
-    df = fetch_data()
+    df = df_cloud.copy()
 
     selected_date_str = today.strftime("%Y-%m-%d")
 
@@ -348,7 +387,7 @@ with tab_dashboard:
             
             def split_overlapping_blocks(df):
                 if df.empty: return df
-                interrupt_types = ['機台維修', '換線作業停機 1837-946', '待料停機', '中午用餐', '設備蒸汽殺菌', '設備CIP清洗']
+                interrupt_types = ALL_INTERRUPT_TYPES
                 base_blocks = df[~df['作業類型'].isin(interrupt_types)].to_dict('records')
                 interrupt_blocks = df[df['作業類型'].isin(interrupt_types)].to_dict('records')
                 new_records = []
@@ -506,7 +545,7 @@ with tab_dashboard:
                 else:
                     st.success("- ✨ **整體產能狀況良好**：今日有生產的產線，總稼動率均維持在 80% 以上。")
                     
-            abnormal_df = df_display[df_display['作業類型'].isin(['機台維修', '待料停機', '換線作業停機 1837-946'])]
+            abnormal_df = df_display[df_display['作業類型'].isin(ABNORMAL_DOWNTIME_TYPES)]
             if not abnormal_df.empty:
                 abnormal_df['實際花費時間(H)'] = pd.to_numeric(abnormal_df['實際花費時間(H)'], errors='coerce').fillna(0)
                 total_abnormal_hours = abnormal_df['實際花費時間(H)'].sum()
@@ -603,7 +642,6 @@ with tab_dashboard:
     st.markdown("---")
     st.subheader(f"二、 {selected_date_str} 產線與殺菌設備運作紀錄表")
     if not df_display.empty and len(df_display) > 0:
-        # 隱藏內部用的 _sheet_row 欄位
         display_cols = [c for c in df_display.columns if c not in ['_sheet_row', 'Start', 'Finish']]
         st.dataframe(df_display[display_cols], use_container_width=True)
 
@@ -617,7 +655,7 @@ with tab_edit:
     edit_query_date = st.date_input("1. 選擇要查詢 / 修改的日期", date.today(), key="edit_query_date")
     edit_date_str = edit_query_date.strftime("%Y-%m-%d")
 
-    df_all = fetch_data()
+    df_all = df_cloud.copy()
 
     if df_all.empty or '日期' not in df_all.columns:
         st.info("目前雲端資料庫中尚無任何紀錄。")
@@ -627,7 +665,6 @@ with tab_edit:
         if df_day.empty:
             st.info(f"雲端資料庫中查無 {edit_date_str} 的紀錄，請切換其他日期。")
         else:
-            # 建立下拉選單的選項標籤
             record_options = {}
             for _, row in df_day.iterrows():
                 r_num = int(row['_sheet_row'])
@@ -642,12 +679,11 @@ with tab_edit:
 
             target_row = record_options[selected_label]
             sheet_row_num = int(target_row['_sheet_row'])
-            k = f"edit_{sheet_row_num}"  # 唯一 key 前綴，確保切換紀錄時表單數值同步更新
+            k = f"edit_{sheet_row_num}"
 
             st.markdown("---")
             st.subheader(f"正在編輯：試算表第 {sheet_row_num} 列")
 
-            # 載入既有值
             orig_date = pd.to_datetime(target_row['日期']).date()
             edit_rec_date = st.date_input("紀錄日期", value=orig_date, key=f"{k}_date")
 
@@ -799,3 +835,488 @@ with tab_edit:
                             st.rerun()
                         except Exception as e:
                             st.error(f"刪除失敗: {e}")
+
+# ==========================================
+# 分頁 4：月報統計分析
+# ==========================================
+with tab_monthly:
+    st.header("📅 月報統計分析")
+
+    now_date = date.today()
+    df_src = df_cloud.copy()
+
+    # 收集可選年份清單
+    available_years = {now_date.year}
+    if not df_src.empty and '日期' in df_src.columns:
+        parsed_dates = pd.to_datetime(df_src['日期'], errors='coerce')
+        valid_years = parsed_dates.dropna().dt.year.astype(int).unique().tolist()
+        available_years.update(valid_years)
+    year_list = sorted(available_years, reverse=True)
+
+    ym_col1, ym_col2, _ = st.columns([1, 1, 3])
+    with ym_col1:
+        sel_year = st.selectbox(
+            "選擇年份", year_list,
+            index=year_list.index(now_date.year),
+            key="monthly_sel_year"
+        )
+    with ym_col2:
+        sel_month = st.selectbox(
+            "選擇月份", list(range(1, 13)),
+            index=now_date.month - 1,
+            format_func=lambda m: f"{m:02d} 月",
+            key="monthly_sel_month"
+        )
+
+    ym_str = f"{sel_year}-{sel_month:02d}"
+    st.caption(
+        "計算口徑：產線僅計入「產品生產」（排除滅菌釜），並自動扣除同設備同日重疊之停機／清洗／換線／用餐時段；"
+        "稼動率與產出率皆採「總量加權」計算（調配噸數為 0 或空白之批次不計入產出率）；"
+        "殺菌機比照扣除重疊時段並依流速 (L/H) 重新計算處理量。"
+    )
+
+    if df_src.empty or '日期' not in df_src.columns:
+        st.info("目前雲端資料庫中尚無任何紀錄。")
+    else:
+        df_src['_dt'] = pd.to_datetime(df_src['日期'], errors='coerce')
+        df_m = df_src[(df_src['_dt'].dt.year == sel_year) & (df_src['_dt'].dt.month == sel_month)].copy()
+
+        if df_m.empty:
+            st.info(f"雲端資料庫中查無 **{ym_str}** 的紀錄，請切換其他月份。")
+        else:
+            # 確保必要欄位存在並清理格式
+            for col in ['設備類別', '設備名稱', '作業類型', '產品名稱', '開始時間', '結束時間']:
+                if col not in df_m.columns:
+                    df_m[col] = ""
+                df_m[col] = df_m[col].astype(str).str.strip()
+
+            for col in ['實際生產數量(瓶)', '單瓶容量(ml/g)', '調配(生產)噸數(T)', '設備標準產能(瓶/H)', '實際花費時間(H)']:
+                if col not in df_m.columns:
+                    df_m[col] = 0
+
+            df_m['_date_str'] = df_m['_dt'].dt.strftime("%Y-%m-%d")
+
+            def _combine_dt(row, time_col):
+                t_val = parse_time_safe(row[time_col])
+                return datetime.combine(row['_dt'].date(), t_val)
+
+            df_m['_start_dt'] = df_m.apply(lambda r: _combine_dt(r, '開始時間'), axis=1)
+            df_m['_end_dt'] = df_m.apply(lambda r: _combine_dt(r, '結束時間'), axis=1)
+            df_m['_bottles'] = df_m['實際生產數量(瓶)'].apply(parse_float_safe)
+            df_m['_weight'] = df_m['單瓶容量(ml/g)'].apply(parse_float_safe)
+            df_m['_rate'] = df_m['設備標準產能(瓶/H)'].apply(parse_float_safe)
+            df_m['_tons'] = df_m['調配(生產)噸數(T)'].apply(parse_float_safe)
+            df_m['_hours'] = df_m.apply(
+                lambda r: parse_float_safe(r['實際花費時間(H)'])
+                if parse_float_safe(r['實際花費時間(H)']) > 0
+                else max(0.0, (r['_end_dt'] - r['_start_dt']).total_seconds() / 3600.0),
+                axis=1
+            )
+
+            # 建立同設備同日的非生產中斷時段對照表
+            interrupt_map = {}
+            df_interrupts = df_m[df_m['作業類型'].isin(ALL_INTERRUPT_TYPES)]
+            for _, r in df_interrupts.iterrows():
+                if r['_end_dt'] > r['_start_dt']:
+                    interrupt_map.setdefault((r['設備名稱'], r['_date_str']), []).append((r['_start_dt'], r['_end_dt']))
+
+            # --------------------------------------------------
+            # 一、各產線當月總稼動率
+            # --------------------------------------------------
+            st.markdown("---")
+            st.subheader(f"一、 {ym_str} 各產線當月總稼動率（僅計實際生產時數）")
+
+            prod_df = df_m[(df_m['設備類別'] == '生產線') & (df_m['作業類型'] == '產品生產')].copy()
+            if not prod_df.empty:
+                prod_df['_net_hours'] = prod_df.apply(
+                    lambda r: calc_net_hours(r['_start_dt'], r['_end_dt'], interrupt_map.get((r['設備名稱'], r['_date_str']), [])),
+                    axis=1
+                )
+                prod_df['_theo_bottles'] = prod_df['_net_hours'] * prod_df['_rate']
+                prod_df['_filled_tons'] = (prod_df['_bottles'] * prod_df['_weight']) / 1_000_000.0
+
+            line_summary_rows = []
+            line_cols = st.columns(len(LINES))
+            for idx, line in enumerate(LINES):
+                g = prod_df[prod_df['設備名稱'] == line] if not prod_df.empty else pd.DataFrame()
+                batches = len(g)
+                net_h = g['_net_hours'].sum() if not g.empty else 0.0
+                bottles = int(round(g['_bottles'].sum())) if not g.empty else 0
+                theo = int(round(g['_theo_bottles'].sum())) if not g.empty else 0
+                util = round((bottles / theo) * 100, 1) if theo > 0 else None
+
+                line_summary_rows.append({
+                    '產線': line,
+                    '生產批數': batches,
+                    '實際生產時數(H)': round(net_h, 2),
+                    '總生產瓶數': bottles,
+                    '總理論產出瓶數': theo,
+                    '月度稼動率(%)': util
+                })
+
+                with line_cols[idx]:
+                    if util is not None:
+                        icon = "🟢" if util >= 80 else "🔴"
+                        st.metric(
+                            label=f"{icon} {line} 產線",
+                            value=f"{util:.1f}%",
+                            delta=f"淨生產 {net_h:.2f} H ｜ {bottles:,} 瓶",
+                            delta_color="off"
+                        )
+                    else:
+                        st.metric(label=f"⚪ {line} 產線", value="無生產紀錄")
+
+            df_line_summary = pd.DataFrame(line_summary_rows)
+            df_line_chart = df_line_summary.dropna(subset=['月度稼動率(%)']).copy()
+            if not df_line_chart.empty:
+                df_line_chart['達標狀態'] = df_line_chart['月度稼動率(%)'].apply(lambda v: '達標 (≥80%)' if v >= 80 else '未達標 (<80%)')
+                fig_line = px.bar(
+                    df_line_chart,
+                    x='產線',
+                    y='月度稼動率(%)',
+                    color='達標狀態',
+                    color_discrete_map={'達標 (≥80%)': '#2ECC71', '未達標 (<80%)': '#E74C3C'},
+                    text='月度稼動率(%)',
+                    title=f"{ym_str} 各產線月度稼動率對比 (%)",
+                    height=340
+                )
+                fig_line.update_traces(texttemplate='%{text:.1f}%', textposition='outside')
+                fig_line.add_hline(y=80, line_dash="dash", line_color="#C0392B", annotation_text="基準線 80%", annotation_position="top right")
+                fig_line.update_yaxes(range=[0, max(105, df_line_chart['月度稼動率(%)'].max() + 12)])
+                fig_line.update_layout(legend_title_text="", margin=dict(t=50, b=30))
+                st.plotly_chart(fig_line, use_container_width=True)
+
+            st.dataframe(df_line_summary, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="⬇️ 下載：各產線月度稼動率 (CSV)",
+                data=df_to_csv_bytes(df_line_summary),
+                file_name=f"{ym_str}_各產線稼動率.csv",
+                mime="text/csv",
+                key=f"dl_line_{ym_str}"
+            )
+
+            # --------------------------------------------------
+            # 二、各別品項設備稼動率與產品產出率（依產線＋品項）
+            # --------------------------------------------------
+            st.markdown("---")
+            st.subheader(f"二、 {ym_str} 各別品項設備稼動率與產品產出率（依產線＋品項）")
+
+            if prod_df.empty:
+                st.info(f"{ym_str} 尚無「產品生產」紀錄。")
+            else:
+                item_rows = []
+                for (line, prod_name), g in prod_df.groupby(['設備名稱', '產品名稱'], dropna=False):
+                    if not prod_name or "非" in prod_name:
+                        continue
+                    batches = len(g)
+                    net_h = g['_net_hours'].sum()
+                    bottles = g['_bottles'].sum()
+                    theo = g['_theo_bottles'].sum()
+                    tons = g['_tons'].sum()
+                    filled_tons = g['_filled_tons'].sum()
+
+                    util = round((bottles / theo) * 100, 1) if theo > 0 else None
+                    valid_y = g[g['_tons'] > 0]
+                    yld = round((valid_y['_filled_tons'].sum() / valid_y['_tons'].sum()) * 100, 1) if valid_y['_tons'].sum() > 0 else None
+
+                    item_rows.append({
+                        '_line_order': LINES.index(line) if line in LINES else 999,
+                        '產線': line,
+                        '產品名稱': prod_name,
+                        '生產批數': int(batches),
+                        '總實際生產時數(H)': round(net_h, 2),
+                        '總生產瓶數': int(round(bottles)),
+                        '總調配噸數(T)': round(tons, 3),
+                        '總充填噸數(T)': round(filled_tons, 3),
+                        '設備稼動率(%)': util,
+                        '產品產出率(%)': yld
+                    })
+
+                if not item_rows:
+                    st.info(f"{ym_str} 尚無有效的品項生產紀錄。")
+                else:
+                    df_items = pd.DataFrame(item_rows).sort_values(
+                        by=['_line_order', '總生產瓶數'], ascending=[True, False]
+                    ).drop(columns=['_line_order']).reset_index(drop=True)
+
+                    existing_lines = [l for l in LINES if l in df_items['產線'].unique()] + [
+                        l for l in df_items['產線'].unique() if l not in LINES
+                    ]
+                    sel_lines_filter = st.multiselect(
+                        "篩選產線（預設全部顯示）",
+                        options=existing_lines,
+                        default=existing_lines,
+                        key=f"monthly_item_line_filter_{ym_str}"
+                    )
+                    df_items_view = df_items[df_items['產線'].isin(sel_lines_filter)].copy()
+
+                    st.dataframe(df_items_view, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        label="⬇️ 下載：各品項效能明細 (CSV)",
+                        data=df_to_csv_bytes(df_items_view),
+                        file_name=f"{ym_str}_各品項效能與產出率.csv",
+                        mime="text/csv",
+                        key=f"dl_items_{ym_str}"
+                    )
+
+                    if not df_items_view.empty:
+                        df_items_view['標籤'] = df_items_view['產線'] + " ｜ " + df_items_view['產品名稱']
+
+                        # 稼動率橫向長條圖
+                        df_u = df_items_view.dropna(subset=['設備稼動率(%)']).copy()
+                        if not df_u.empty:
+                            df_u['達標'] = df_u['設備稼動率(%)'].apply(lambda v: '≥80%' if v >= 80 else '<80%')
+                            fig_iu = px.bar(
+                                df_u,
+                                x='設備稼動率(%)',
+                                y='標籤',
+                                orientation='h',
+                                color='達標',
+                                color_discrete_map={'≥80%': '#2ECC71', '<80%': '#E74C3C'},
+                                text='設備稼動率(%)',
+                                title=f"{ym_str} 各品項設備稼動率 (%)",
+                                height=max(320, len(df_u) * 32 + 90)
+                            )
+                            fig_iu.update_traces(texttemplate='%{text:.1f}%', textposition='outside')
+                            fig_iu.add_vline(x=80, line_dash="dash", line_color="#C0392B", annotation_text="基準線 80%", annotation_position="top")
+                            fig_iu.update_yaxes(autorange="reversed", title_text="")
+                            fig_iu.update_xaxes(range=[0, max(105, df_u['設備稼動率(%)'].max() + 12)])
+                            fig_iu.update_layout(legend_title_text="", margin=dict(t=50, b=30, l=10, r=40))
+                            st.plotly_chart(fig_iu, use_container_width=True)
+
+                        # 產出率橫向長條圖
+                        df_y = df_items_view.dropna(subset=['產品產出率(%)']).copy()
+                        if not df_y.empty:
+                            df_y['達標'] = df_y['產品產出率(%)'].apply(lambda v: '≥95%' if v >= 95 else '<95%')
+                            fig_iy = px.bar(
+                                df_y,
+                                x='產品產出率(%)',
+                                y='標籤',
+                                orientation='h',
+                                color='達標',
+                                color_discrete_map={'≥95%': '#3498DB', '<95%': '#E67E22'},
+                                text='產品產出率(%)',
+                                title=f"{ym_str} 各品項產品產出率 (%)",
+                                height=max(320, len(df_y) * 32 + 90)
+                            )
+                            fig_iy.update_traces(texttemplate='%{text:.1f}%', textposition='outside')
+                            fig_iy.add_vline(x=95, line_dash="dash", line_color="#D35400", annotation_text="基準線 95%", annotation_position="top")
+                            fig_iy.update_yaxes(autorange="reversed", title_text="")
+                            fig_iy.update_xaxes(range=[0, max(105, df_y['產品產出率(%)'].max() + 12)])
+                            fig_iy.update_layout(legend_title_text="", margin=dict(t=50, b=30, l=10, r=40))
+                            st.plotly_chart(fig_iy, use_container_width=True)
+
+            # --------------------------------------------------
+            # 三、當月停機與非生產時數統計（分組、分設備類別）
+            # --------------------------------------------------
+            st.markdown("---")
+            st.subheader(f"三、 {ym_str} 停機與非生產時數統計")
+
+            def build_downtime_summary(sub_df, exclude_changeover=False):
+                rows = []
+                types_to_show = [
+                    t for t in ALL_INTERRUPT_TYPES
+                    if not (exclude_changeover and t == "換線作業停機 1837-946" and len(sub_df[sub_df['作業類型'] == t]) == 0)
+                ]
+                abn_cnt, abn_hrs, pln_cnt, pln_hrs = 0, 0.0, 0, 0.0
+                for t_name in types_to_show:
+                    group_label = "異常停機" if t_name in ABNORMAL_DOWNTIME_TYPES else "計畫性清洗／用餐"
+                    g = sub_df[sub_df['作業類型'] == t_name]
+                    cnt = int(len(g))
+                    hrs = float(g['_hours'].sum()) if not g.empty else 0.0
+                    if group_label == "異常停機":
+                        abn_cnt += cnt
+                        abn_hrs += hrs
+                    else:
+                        pln_cnt += cnt
+                        pln_hrs += hrs
+                    rows.append({
+                        '類別': group_label,
+                        '作業類型(原因)': t_name,
+                        '發生次數': cnt,
+                        '總時數(H)': round(hrs, 2)
+                    })
+                return pd.DataFrame(rows), abn_cnt, round(abn_hrs, 2), pln_cnt, round(pln_hrs, 2)
+
+            dt_line_src = df_m[(df_m['設備類別'] == '生產線') & (df_m['作業類型'].isin(ALL_INTERRUPT_TYPES))]
+            dt_ster_src = df_m[(df_m['設備類別'] == '殺菌機') & (df_m['作業類型'].isin(ALL_INTERRUPT_TYPES))]
+
+            df_dt_line, l_abn_c, l_abn_h, l_pln_c, l_pln_h = build_downtime_summary(dt_line_src, exclude_changeover=False)
+            df_dt_ster, s_abn_c, s_abn_h, s_pln_c, s_pln_h = build_downtime_summary(dt_ster_src, exclude_changeover=True)
+
+            dt_col1, dt_col2 = st.columns(2)
+            with dt_col1:
+                st.markdown("**🏭 生產線（4 條產線合計）**")
+                m1, m2 = st.columns(2)
+                m1.metric("🔴 異常停機", f"{l_abn_h:.2f} H", delta=f"{l_abn_c} 次", delta_color="off")
+                m2.metric("🔵 計畫性清洗／用餐", f"{l_pln_h:.2f} H", delta=f"{l_pln_c} 次", delta_color="off")
+                st.dataframe(df_dt_line, use_container_width=True, hide_index=True)
+                st.download_button(
+                    label="⬇️ 下載：生產線停機統計 (CSV)",
+                    data=df_to_csv_bytes(df_dt_line),
+                    file_name=f"{ym_str}_生產線停機統計.csv",
+                    mime="text/csv",
+                    key=f"dl_dt_line_{ym_str}"
+                )
+
+            with dt_col2:
+                st.markdown("**🌡️ 殺菌機（3 台殺菌機合計）**")
+                m3, m4 = st.columns(2)
+                m3.metric("🔴 異常停機", f"{s_abn_h:.2f} H", delta=f"{s_abn_c} 次", delta_color="off")
+                m4.metric("🔵 計畫性清洗／用餐", f"{s_pln_h:.2f} H", delta=f"{s_pln_c} 次", delta_color="off")
+                st.dataframe(df_dt_ster, use_container_width=True, hide_index=True)
+                st.download_button(
+                    label="⬇️ 下載：殺菌機停機統計 (CSV)",
+                    data=df_to_csv_bytes(df_dt_ster),
+                    file_name=f"{ym_str}_殺菌機停機統計.csv",
+                    mime="text/csv",
+                    key=f"dl_dt_ster_{ym_str}"
+                )
+
+            # 停機原因分組長條圖
+            df_dt_line_c = df_dt_line.assign(設備類別='生產線')
+            df_dt_ster_c = df_dt_ster.assign(設備類別='殺菌機')
+            df_dt_plot = pd.concat([df_dt_line_c, df_dt_ster_c], ignore_index=True)
+            df_dt_plot = df_dt_plot[df_dt_plot['總時數(H)'] > 0]
+            if not df_dt_plot.empty:
+                fig_dt = px.bar(
+                    df_dt_plot,
+                    x='作業類型(原因)',
+                    y='總時數(H)',
+                    color='設備類別',
+                    barmode='group',
+                    color_discrete_map={'生產線': '#5C6BC0', '殺菌機': '#26A69A'},
+                    text='總時數(H)',
+                    hover_data=['類別', '發生次數'],
+                    title=f"{ym_str} 各原因停機與非生產時數對比 (H)",
+                    height=360
+                )
+                fig_dt.update_traces(texttemplate='%{text:.1f}H', textposition='outside')
+                fig_dt.update_yaxes(range=[0, df_dt_plot['總時數(H)'].max() * 1.18 + 1])
+                fig_dt.update_layout(xaxis_title="", margin=dict(t=50, b=30))
+                st.plotly_chart(fig_dt, use_container_width=True)
+
+            # --------------------------------------------------
+            # 四、殺菌機當月處理量統計（扣除重疊並依流速重算）
+            # --------------------------------------------------
+            st.markdown("---")
+            st.subheader(f"四、 {ym_str} 殺菌機當月處理量統計（扣除重疊並依流速重算）")
+
+            ster_df = df_m[(df_m['設備類別'] == '殺菌機') & (df_m['作業類型'] == '產品殺菌作業')].copy()
+            if not ster_df.empty:
+                ster_df['_net_hours'] = ster_df.apply(
+                    lambda r: calc_net_hours(r['_start_dt'], r['_end_dt'], interrupt_map.get((r['設備名稱'], r['_date_str']), [])),
+                    axis=1
+                )
+                ster_df['_flow_rate'] = ster_df.apply(
+                    lambda r: r['_rate'] if r['_rate'] > 0 else float(STERILIZER_CAPACITY.get(r['設備名稱'], 0)),
+                    axis=1
+                )
+                ster_df['_net_vol_L'] = ster_df['_net_hours'] * ster_df['_flow_rate']
+                ster_df['_net_vol_T'] = ster_df['_net_vol_L'] / 1000.0
+
+            ster_equip_rows = []
+            ster_cols = st.columns(len(STERILIZERS))
+            for idx, s_name in enumerate(STERILIZERS):
+                g = ster_df[ster_df['設備名稱'] == s_name] if not ster_df.empty else pd.DataFrame()
+                batches = int(len(g))
+                net_h = g['_net_hours'].sum() if not g.empty else 0.0
+                vol_L = g['_net_vol_L'].sum() if not g.empty else 0.0
+                vol_T = vol_L / 1000.0
+
+                ster_equip_rows.append({
+                    '殺菌機': s_name,
+                    '殺菌批數': batches,
+                    '總殺菌時數(H)': round(net_h, 2),
+                    '總處理量(L)': round(vol_L, 1),
+                    '總處理量(T)': round(vol_T, 2)
+                })
+
+                with ster_cols[idx]:
+                    if batches > 0:
+                        st.metric(
+                            label=f"🌡️ {s_name}",
+                            value=f"{vol_L:,.1f} L",
+                            delta=f"{vol_T:,.2f} T ｜ 淨殺菌 {net_h:.2f} H",
+                            delta_color="off"
+                        )
+                    else:
+                        st.metric(label=f"⚪ {s_name}", value="0 L", delta="無殺菌紀錄", delta_color="off")
+
+            df_ster_equip = pd.DataFrame(ster_equip_rows)
+            df_se_chart = df_ster_equip[df_ster_equip['總處理量(L)'] > 0].copy()
+            if not df_se_chart.empty:
+                df_se_chart['顯示文字'] = df_se_chart.apply(lambda r: f"{r['總處理量(L)']:,.0f} L ({r['總處理量(T)']:,.2f} T)", axis=1)
+                fig_se = px.bar(
+                    df_se_chart,
+                    x='殺菌機',
+                    y='總處理量(L)',
+                    text='顯示文字',
+                    color='殺菌機',
+                    title=f"{ym_str} 各殺菌機月處理量 (L / T)",
+                    height=340
+                )
+                fig_se.update_traces(textposition='outside')
+                fig_se.update_yaxes(range=[0, df_se_chart['總處理量(L)'].max() * 1.18 + 100])
+                fig_se.update_layout(showlegend=False, xaxis_title="", margin=dict(t=50, b=30))
+                st.plotly_chart(fig_se, use_container_width=True)
+
+            st.dataframe(df_ster_equip, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="⬇️ 下載：殺菌機各機台總量 (CSV)",
+                data=df_to_csv_bytes(df_ster_equip),
+                file_name=f"{ym_str}_殺菌機各機台總量.csv",
+                mime="text/csv",
+                key=f"dl_ster_equip_{ym_str}"
+            )
+
+            st.markdown("#### 📋 各殺菌品項總量表")
+            if ster_df.empty:
+                st.info(f"{ym_str} 尚無「產品殺菌作業」紀錄。")
+            else:
+                ster_prod_rows = []
+                for p_name, g in ster_df.groupby('產品名稱', dropna=False):
+                    if not p_name or "非" in p_name:
+                        continue
+                    vol_L = g['_net_vol_L'].sum()
+                    ster_prod_rows.append({
+                        '產品名稱': p_name,
+                        '殺菌批數': int(len(g)),
+                        '總殺菌時數(H)': round(g['_net_hours'].sum(), 2),
+                        '總處理量(L)': round(vol_L, 1),
+                        '總處理量(T)': round(vol_L / 1000.0, 2)
+                    })
+
+                if not ster_prod_rows:
+                    st.info(f"{ym_str} 尚無有效的殺菌品項紀錄。")
+                else:
+                    df_ster_prod = pd.DataFrame(ster_prod_rows).sort_values(
+                        by='總處理量(L)', ascending=False
+                    ).reset_index(drop=True)
+
+                    st.dataframe(df_ster_prod, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        label="⬇️ 下載：殺菌品項總量 (CSV)",
+                        data=df_to_csv_bytes(df_ster_prod),
+                        file_name=f"{ym_str}_殺菌品項總量.csv",
+                        mime="text/csv",
+                        key=f"dl_ster_prod_{ym_str}"
+                    )
+
+                    df_sp_chart = df_ster_prod[df_ster_prod['總處理量(L)'] > 0].copy()
+                    if not df_sp_chart.empty:
+                        df_sp_chart['顯示文字'] = df_sp_chart.apply(lambda r: f"{r['總處理量(L)']:,.0f} L ({r['總處理量(T)']:,.2f} T)", axis=1)
+                        fig_sp = px.bar(
+                            df_sp_chart,
+                            x='總處理量(L)',
+                            y='產品名稱',
+                            orientation='h',
+                            text='顯示文字',
+                            title=f"{ym_str} 各殺菌品項月處理量 (L / T)",
+                            height=max(320, len(df_sp_chart) * 32 + 90)
+                        )
+                        fig_sp.update_traces(textposition='outside', marker_color='#26A69A')
+                        fig_sp.update_yaxes(autorange="reversed", title_text="")
+                        fig_sp.update_xaxes(range=[0, df_sp_chart['總處理量(L)'].max() * 1.25 + 100])
+                        fig_sp.update_layout(margin=dict(t=50, b=30, l=10, r=40))
+                        st.plotly_chart(fig_sp, use_container_width=True)
