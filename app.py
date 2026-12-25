@@ -1,3 +1,4 @@
+import re
 import streamlit as st
 import pandas as pd
 from datetime import datetime, date, time
@@ -20,7 +21,7 @@ def init_connection():
         client = gspread.authorize(creds)
         sheet = client.open("產線生產紀錄_DB").sheet1
         return sheet
-    except Exception as e:
+    except Exception:
         return None
 
 # 初始化連線
@@ -30,7 +31,77 @@ db_connected = True if sheet else False
 if not db_connected:
     st.error("資料庫連線失敗，請檢查 GCP 金鑰或試算表名稱設定。")
 
-# 讀取雲端資料函數 (附帶原始 Google Sheet 列號，供修改與刪除使用)
+# --- 清單常數定義 ---
+STERILIZERS = [
+    "GEA 12噸板式殺菌機",
+    "APV 12噸板式殺菌機",
+    "鉅鵬 4噸管式殺菌機"
+]
+
+STERILIZER_CAPACITY = {
+    "GEA 12噸板式殺菌機": 12000,
+    "APV 12噸板式殺菌機": 12000,
+    "鉅鵬 4噸管式殺菌機": 4000
+}
+
+LINES = ["TR/G7", "TR/7", "PE", "PP"]
+
+LINE_COLORS = {
+    "TR/G7": "#3498DB",
+    "TR/7": "#9B59B6",
+    "PE": "#26A69A",
+    "PP": "#F39C12"
+}
+
+# 各產線固定標準產能 (瓶/H) — 僅套用於「產品生產」
+FIXED_LINE_RATES = {
+    "TR/G7": 6000,
+    "TR/7": 6000,
+    "PP": 6000
+}
+
+# PE 線雙規格標準產能 (ml/g -> 瓶/H)
+PE_SPEC_RATES = {
+    1837: 3000,
+    946: 4200
+}
+
+EQUIPMENT_ORDER = STERILIZERS + LINES
+
+STERILIZER_TASKS = [
+    "產品殺菌作業", "設備蒸汽殺菌", "設備CIP清洗", "機台維修", "待料停機", "中午用餐"
+]
+
+LINE_TASKS = [
+    "產品生產", "設備蒸汽殺菌", "設備CIP清洗", "機台維修", "換線作業停機 1837-946", "待料停機", "中午用餐", "滅菌釜---產品殺菌"
+]
+
+ABNORMAL_DOWNTIME_TYPES = ["機台維修", "待料停機", "換線作業停機 1837-946"]
+PLANNED_DOWNTIME_TYPES = ["設備蒸汽殺菌", "設備CIP清洗", "中午用餐"]
+ALL_INTERRUPT_TYPES = ABNORMAL_DOWNTIME_TYPES + PLANNED_DOWNTIME_TYPES
+
+PRODUCTS = [
+    "台牧-生乳---殺菌", "雲乳-純濃鮮乳", "台牧-茶の魔手專用", "台牧-六甲田莊鮮乳",
+    "台牧-A2β生乳---殺菌", "台牧-六甲田莊極選A2β鮮乳",
+    "元初-高蛋白濃豆乳---殺菌", "元初-高蛋白濃豆乳 900", "元初-高蛋白濃豆乳 400",
+    "有飲-開心果四季春奶茶 400",
+    "全家-抹茶牛奶 400", "全家-紅茶牛奶 400",
+    "全家-可可牛奶 400", "全家-印度拉茶 400", "全家-3點1刻奶茶 400",
+    "台牧-六甲雙韻茶牛乳 900", "台牧-六甲純培咖啡牛乳 900",
+    "翔本-特濃厚牛乳", "茗登-提茉西特濃牛乳",
+    "AGV-梅子番茄---殺菌", "AGV-鮮採梅番茄 900", "AGV-梅子番茄 400",
+    "匯紘-阿薩姆奶茶", "匯紘-阿薩姆青森蘋果奶茶", "匯紘-阿薩姆雙茶會烏龍奶茶",
+    "英泉-全脂牛乳---殺菌", "英泉-全脂牛乳 1837", "英泉-全脂牛乳 946",
+    "牛奶本味 946", "抹茶本位 946", "奶茶本位 946", "芝麻本位 946", "果汁牛乳 946",
+    "台牧-六甲田莊巧克力牛乳乳飲品 946", "台牧-六甲田莊咖啡牛乳乳飲品 946",
+    "AGV-寒天檸檬400", "AGV-寒天百香400", "AGV-寒天仙草400", "AGV-番茄蜂蜜綜合蔬菜汁400",
+    "英泉-巧克力200", "英泉-麥芽210", "英泉-蘋果210", "英泉-草莓210", "英泉-優酪乳乳酸飲料", "英泉-蔓越莓乳酸飲料",
+    "台牧-六甲田莊鮮乳210", "台牧-極選牛乳210", "台牧-珍稀牛乳210",
+    "7-11-抹茶燕麥400", "7-11-豆漿紅茶400",
+    "久津-波蜜鮮採果園柳橙汁 TR900", "久津-波蜜鮮採果園紅心芭樂綜合果汁---殺菌", "久津-波蜜鮮採果園紅心芭樂綜合果汁 TR900", "久津-波蜜鮮採果園紅心芭樂綜合果汁 TR400",
+]
+
+# --- 資料讀取與輔助函數 ---
 def fetch_data():
     if db_connected:
         try:
@@ -42,8 +113,8 @@ def fetch_data():
                 return df
             else:
                 return pd.DataFrame(columns=[
-                    '日期', '設備類別', '設備名稱', '作業類型', '產品名稱', 
-                    '開始時間', '結束時間', '實際花費時間(H)', '實際生產數量(瓶)', 
+                    '日期', '設備類別', '設備名稱', '作業類型', '產品名稱',
+                    '開始時間', '結束時間', '實際花費時間(H)', '實際生產數量(瓶)',
                     '單瓶容量(ml/g)', '調配(生產)噸數(T)',
                     '設備標準產能(瓶/H)', '設備稼動效率(%)', '產品產出率(%)', '殺菌後成品量(L)', '備註', '_sheet_row'
                 ])
@@ -51,7 +122,6 @@ def fetch_data():
             st.warning(f"讀取資料異常: {e}")
     return pd.DataFrame()
 
-# 輔助函數：安全解析時間字串
 def parse_time_safe(t_str):
     t_str = str(t_str).strip()
     for fmt in ("%H:%M:%S", "%H:%M"):
@@ -61,7 +131,6 @@ def parse_time_safe(t_str):
             continue
     return time(8, 0, 0)
 
-# 輔助函數：安全解析數值
 def parse_int_safe(val, default=0):
     try:
         return int(float(val))
@@ -74,7 +143,59 @@ def parse_float_safe(val, default=0.0):
     except (ValueError, TypeError):
         return default
 
-# 輔助函數：計算扣除重疊停機時段後的淨時數(H)
+def fmt_num(val, decimals=2):
+    return f"{val:.{decimals}f}".rstrip('0').rstrip('.')
+
+# 白名單偵測品名中的常見容量（避免誤抓 7-11、3點1刻、A2 等非容量數字）
+def detect_capacity_from_product(product_name):
+    m = re.search(r'(?<!\d)(1837|946|900|400|210|200)(?!\d)', str(product_name))
+    return int(m.group(1)) if m else None
+
+# 輸入區 / 修改區用：依產線與單瓶容量取得鎖定標準產能（PE 非 1837/946 回傳 None 表示解鎖）
+def get_fixed_line_rate(equip, capacity):
+    if equip in FIXED_LINE_RATES:
+        return FIXED_LINE_RATES[equip]
+    if equip == "PE":
+        try:
+            cap_int = int(round(float(capacity)))
+        except (ValueError, TypeError):
+            cap_int = None
+        if cap_int in PE_SPEC_RATES:
+            return PE_SPEC_RATES[cap_int]
+    return None
+
+# 月報用：判斷 PE 規格（優先看單瓶容量，其次比對品名）
+def get_pe_spec(capacity, product_name):
+    try:
+        cap_int = int(round(float(capacity)))
+    except (ValueError, TypeError):
+        cap_int = None
+    if cap_int in PE_SPEC_RATES:
+        return str(cap_int)
+    m = re.search(r'(?<!\d)(1837|946)(?!\d)', str(product_name))
+    if m:
+        return m.group(1)
+    return "其他"
+
+# 月報用：解析各批套用的標準產能 (瓶/H)
+def resolve_monthly_std_rate(equip, capacity, product_name, orig_rate):
+    if equip in FIXED_LINE_RATES:
+        return float(FIXED_LINE_RATES[equip])
+    if equip == "PE":
+        spec = get_pe_spec(capacity, product_name)
+        if spec in ("1837", "946"):
+            return float(PE_SPEC_RATES[int(spec)])
+    return parse_float_safe(orig_rate, 0.0)
+
+# 切換產品名稱時自動帶入對應容量的 callback
+def make_product_capacity_callback(prod_key, weight_key):
+    def _cb():
+        cap = detect_capacity_from_product(st.session_state.get(prod_key, ""))
+        if cap is not None:
+            st.session_state[weight_key] = cap
+    return _cb
+
+# 計算扣除重疊停機時段後的淨時數(H)
 def calc_net_hours(start_dt, end_dt, intervals):
     if pd.isna(start_dt) or pd.isna(end_dt) or end_dt <= start_dt:
         return 0.0
@@ -100,73 +221,23 @@ def calc_net_hours(start_dt, end_dt, intervals):
     deduct_sec = sum((ce - cs).total_seconds() for cs, ce in merged)
     return max(0.0, (total_sec - deduct_sec) / 3600.0)
 
-# 輔助函數：轉成支援 Excel 中文的 CSV bytes
+# 轉成支援 Excel 中文的 CSV bytes
 def df_to_csv_bytes(df):
     return df.to_csv(index=False).encode('utf-8-sig')
-
-# --- 清單常數定義 ---
-STERILIZERS = [
-    "GEA 12噸板式殺菌機",
-    "APV 12噸板式殺菌機",
-    "鉅鵬 4噸管式殺菌機"
-]
-
-STERILIZER_CAPACITY = {
-    "GEA 12噸板式殺菌機": 12000,
-    "APV 12噸板式殺菌機": 12000,
-    "鉅鵬 4噸管式殺菌機": 4000
-}
-
-LINES = ["TR/G7", "TR/7", "PE", "PP"]
-
-EQUIPMENT_ORDER = STERILIZERS + LINES
-
-STERILIZER_TASKS = [
-    "產品殺菌作業", "設備蒸汽殺菌", "設備CIP清洗", "機台維修", "待料停機", "中午用餐"
-]
-
-LINE_TASKS = [
-    "產品生產", "設備蒸汽殺菌", "設備CIP清洗", "機台維修", "換線作業停機 1837-946", "待料停機", "中午用餐", "滅菌釜---產品殺菌"
-]
-
-ABNORMAL_DOWNTIME_TYPES = ["機台維修", "待料停機", "換線作業停機 1837-946"]
-PLANNED_DOWNTIME_TYPES = ["設備蒸汽殺菌", "設備CIP清洗", "中午用餐"]
-ALL_INTERRUPT_TYPES = ABNORMAL_DOWNTIME_TYPES + PLANNED_DOWNTIME_TYPES
-
-PRODUCTS = [
-    "台牧-生乳---殺菌", "雲乳-純濃鮮乳", "台牧-茶の魔手專用", "台牧-六甲田莊鮮乳", 
-    "台牧-A2β生乳---殺菌", "台牧-六甲田莊極選A2β鮮乳",
-    "元初-高蛋白濃豆乳---殺菌", "元初-高蛋白濃豆乳 900", "元初-高蛋白濃豆乳 400", 
-    "有飲-開心果四季春奶茶 400", 
-    "全家-抹茶牛奶 400", "全家-紅茶牛奶 400", 
-    "全家-可可牛奶 400", "全家-印度拉茶 400","全家-3點1刻奶茶 400",
-    "台牧-六甲雙韻茶牛乳 900", "台牧-六甲純培咖啡牛乳 900",
-    "翔本-特濃厚牛乳", "茗登-提茉西特濃牛乳",
-    "AGV-梅子番茄---殺菌","AGV-鮮採梅番茄 900", "AGV-梅子番茄 400",
-    "匯紘-阿薩姆奶茶", "匯紘-阿薩姆青森蘋果奶茶", "匯紘-阿薩姆雙茶會烏龍奶茶",
-    "英泉-全脂牛乳---殺菌", "英泉-全脂牛乳 1837", "英泉-全脂牛乳 946", 
-    "牛奶本味 946", "抹茶本位 946", "奶茶本位 946", "芝麻本位 946", "果汁牛乳 946",
-    "台牧-六甲田莊巧克力牛乳乳飲品 946", "台牧-六甲田莊咖啡牛乳乳飲品 946",
-    "AGV-寒天檸檬400", "AGV-寒天百香400", "AGV-寒天仙草400", "AGV-番茄蜂蜜綜合蔬菜汁400",
-    "英泉-巧克力200", "英泉-麥芽210", "英泉-蘋果210", "英泉-草莓210", "英泉-優酪乳乳酸飲料", "英泉-蔓越莓乳酸飲料",
-    "台牧-六甲田莊鮮乳210", "台牧-極選牛乳210", "台牧-珍稀牛乳210",
-    "7-11-抹茶燕麥400", "7-11-豆漿紅茶400",
-    "久津-波蜜鮮採果園柳橙汁 TR900", "久津-波蜜鮮採果園紅心芭樂綜合果汁---殺菌", "久津-波蜜鮮採果園紅心芭樂綜合果汁 TR900", "久津-波蜜鮮採果園紅心芭樂綜合果汁 TR400",
-]
 
 # 共用計算與組裝列資料函數 (新增與修改共用，確保公式 100% 一致)
 def build_record_row(rec_date, equip_type, selected_equip, task_type, selected_product,
                      start_time, end_time, bottle_count, bottle_weight, standard_rate, batch_tons, remarks):
     t1 = datetime.combine(rec_date, start_time)
     t2 = datetime.combine(rec_date, end_time)
-    
+
     total_seconds = (t2 - t1).total_seconds()
     actual_hours = total_seconds / 3600.0
-    
+
     sterilized_volume = 0.0
     performance_rate = 0.0
     yield_rate = 0.0
-    
+
     if equip_type == "殺菌機" and task_type == "產品殺菌作業":
         if total_seconds > 0 and standard_rate > 0:
             capacity_per_second = standard_rate / 3600.0
@@ -177,33 +248,33 @@ def build_record_row(rec_date, equip_type, selected_equip, task_type, selected_p
         if actual_hours > 0 and standard_rate > 0:
             theoretical_output = standard_rate * actual_hours
             performance_rate = (bottle_count / theoretical_output) * 100
-            
+
         if batch_tons > 0:
             actual_tons_filled = (bottle_count * bottle_weight) / 1000000
             yield_rate = (actual_tons_filled / batch_tons) * 100
-    
+
     time_format = "%H:%M:%S" if equip_type == "殺菌機" else "%H:%M"
 
     return [
-        rec_date.strftime("%Y-%m-%d"), 
+        rec_date.strftime("%Y-%m-%d"),
         equip_type,
-        selected_equip, 
+        selected_equip,
         task_type,
         selected_product,
-        start_time.strftime(time_format), 
+        start_time.strftime(time_format),
         end_time.strftime(time_format),
-        round(actual_hours, 4), 
-        bottle_count if is_line_prod else "-", 
+        round(actual_hours, 4),
+        bottle_count if is_line_prod else "-",
         bottle_weight if is_line_prod else "-",
         round(batch_tons, 2) if is_line_prod else "-",
-        standard_rate, 
+        standard_rate,
         f"{round(performance_rate, 1)}%" if is_line_prod else "-",
         f"{round(yield_rate, 1)}%" if is_line_prod else "-",
-        round(sterilized_volume, 2) if (equip_type == "殺菌機" and task_type == "產品殺菌作業") else "-", 
-        remarks  
+        round(sterilized_volume, 2) if (equip_type == "殺菌機" and task_type == "產品殺菌作業") else "-",
+        remarks
     ]
 
-# 🌟 建立分頁介面 (Tabs)
+# 建立分頁介面 (Tabs)
 tab_input, tab_dashboard, tab_edit, tab_monthly = st.tabs([
     "📝 現場紀錄輸入區", "📊 產線戰情可視化", "✏️ 紀錄修改 / 刪除", "📅 月報統計分析"
 ])
@@ -228,12 +299,12 @@ with tab_input:
     if equip_type == "殺菌機":
         selected_equip = st.selectbox("殺菌機選擇", STERILIZERS)
         task_type = st.radio("作業類型", STERILIZER_TASKS)
-        
+
         if task_type == "產品殺菌作業":
             selected_product = st.selectbox("產品名稱", PRODUCTS)
         else:
             selected_product = "-- (非產品殺菌作業) --"
-        
+
         st.markdown("---")
         st.subheader("時間與參數設定")
         col1, col2 = st.columns(2)
@@ -241,7 +312,7 @@ with tab_input:
             start_time = st.time_input("開始時間 (作業開始)", step=1)
         with col2:
             end_time = st.time_input("結束時間 (作業結束)", step=1)
-        
+
         st.markdown("---")
         st.subheader("🎯 設備能力參數")
         capacity = STERILIZER_CAPACITY.get(selected_equip, 0)
@@ -254,7 +325,16 @@ with tab_input:
         is_production = (task_type in ["產品生產", "滅菌釜---產品殺菌"])
 
         if is_production:
-            selected_product = st.selectbox("產品名稱", PRODUCTS)
+            if "input_bottle_weight" not in st.session_state:
+                init_cap = detect_capacity_from_product(PRODUCTS[0])
+                st.session_state["input_bottle_weight"] = init_cap if init_cap is not None else 946
+
+            selected_product = st.selectbox(
+                "產品名稱",
+                PRODUCTS,
+                key="input_line_prod",
+                on_change=make_product_capacity_callback("input_line_prod", "input_bottle_weight")
+            )
         else:
             selected_product = "-- (非生產作業) --"
 
@@ -273,13 +353,45 @@ with tab_input:
             with col3:
                 bottle_count = st.number_input("實際生產數量 (瓶)", min_value=0, value=5000, step=100)
             with col4:
-                bottle_weight = st.number_input("單瓶容量/重量 (ml/g)", min_value=0, value=946, step=1)
-            
+                bottle_weight = st.number_input(
+                    "單瓶容量/重量 (ml/g)",
+                    min_value=0,
+                    step=1,
+                    key="input_bottle_weight",
+                    help="切換產品名稱時會自動偵測常見容量 (1837/946/900/400/210/200)，亦可手動微調。"
+                )
+
             st.markdown("---")
             st.subheader("🎯 效能分析參數")
             col5, col6 = st.columns(2)
             with col5:
-                standard_rate = st.number_input("設備標準產能 (瓶/H)", min_value=1, value=6000, step=100)
+                if task_type == "產品生產":
+                    fixed_rate = get_fixed_line_rate(selected_equip, bottle_weight)
+                    if fixed_rate is not None:
+                        st.number_input(
+                            "設備標準產能 (瓶/H) 🔒",
+                            value=int(fixed_rate),
+                            disabled=True,
+                            key=f"input_std_locked_{selected_equip}_{fixed_rate}"
+                        )
+                        standard_rate = int(fixed_rate)
+                    else:
+                        standard_rate = st.number_input(
+                            "設備標準產能 (瓶/H)（PE 非 1837/946，已解鎖）",
+                            min_value=1,
+                            value=4200,
+                            step=100,
+                            key="input_std_pe_manual"
+                        )
+                else:
+                    # 滅菌釜---產品殺菌維持手動輸入
+                    standard_rate = st.number_input(
+                        "設備標準產能 (瓶/H)",
+                        min_value=1,
+                        value=6000,
+                        step=100,
+                        key="input_std_retort"
+                    )
             with col6:
                 batch_tons = st.number_input("調配(生產)噸數 (T)", min_value=0.0, value=5.0, step=0.1)
 
@@ -299,7 +411,7 @@ with tab_input:
             try:
                 sheet.append_row(new_row)
                 st.success("成功寫入雲端資料庫！")
-                st.rerun() 
+                st.rerun()
             except Exception as e:
                 st.error(f"寫入失敗: {e}")
 
@@ -307,7 +419,7 @@ with tab_input:
 df_cloud = fetch_data()
 
 # ==========================================
-# 分頁 2：戰情看板與分析
+# 分頁 2：戰情看板與分析（維持原狀，讀取試算表原填標準產能）
 # ==========================================
 with tab_dashboard:
     df = df_cloud.copy()
@@ -316,9 +428,9 @@ with tab_dashboard:
 
     if not df.empty and '日期' in df.columns:
         df_display = df[df['日期'] == selected_date_str].copy()
-        
+
         expected_cols = [
-            '調配(生產)噸數(T)', '實際生產數量(瓶)', '單瓶容量(ml/g)', 
+            '調配(生產)噸數(T)', '實際生產數量(瓶)', '單瓶容量(ml/g)',
             '殺菌後成品量(L)', '實際花費時間(H)', '設備標準產能(瓶/H)'
         ]
         for col in expected_cols:
@@ -330,7 +442,7 @@ with tab_dashboard:
             if t.count(':') == 1:
                 return t + ":00"
             return t
-            
+
         df_display['開始時間'] = df_display['開始時間'].apply(fix_time_format)
         df_display['結束時間'] = df_display['結束時間'].apply(fix_time_format)
     else:
@@ -341,21 +453,21 @@ with tab_dashboard:
     if not df_display.empty and len(df_display) > 0:
         try:
             df_chart = df_display.copy()
-            
+
             if '設備名稱' not in df_chart.columns and '產線' in df_chart.columns:
                 df_chart['設備名稱'] = df_chart['產線']
-                
+
             df_chart['Start'] = pd.to_datetime(df_chart['日期'].astype(str) + ' ' + df_chart['開始時間'].astype(str))
             df_chart['Finish'] = pd.to_datetime(df_chart['日期'].astype(str) + ' ' + df_chart['結束時間'].astype(str))
-            
+
             df_chart['顯示標籤'] = df_chart.apply(
                 lambda x: x['產品名稱'] if x['作業類型'] in ['產品生產', '產品殺菌作業', '滅菌釜---產品殺菌'] else x['作業類型'], axis=1
             )
-            
+
             df_chart['狀態分組'] = df_chart['作業類型'].apply(
                 lambda x: '正常生產 / 殺菌' if x in ['產品生產', '產品殺菌作業', '滅菌釜---產品殺菌'] else x
             )
-            
+
             def format_duration(h):
                 try:
                     h_float = float(h)
@@ -363,15 +475,18 @@ with tab_dashboard:
                     minutes = int((h_float - hours) * 60)
                     seconds = int(round((((h_float - hours) * 60) - minutes) * 60))
                     parts = []
-                    if hours > 0: parts.append(f"{hours} 小時")
-                    if minutes > 0: parts.append(f"{minutes} 分")
-                    if seconds > 0: parts.append(f"{seconds} 秒")
+                    if hours > 0:
+                        parts.append(f"{hours} 小時")
+                    if minutes > 0:
+                        parts.append(f"{minutes} 分")
+                    if seconds > 0:
+                        parts.append(f"{seconds} 秒")
                     return " ".join(parts) if parts else "0 秒"
-                except:
+                except Exception:
                     return str(h)
 
             df_chart['花費時間'] = df_chart['實際花費時間(H)'].apply(format_duration)
-            
+
             def get_production_info(row):
                 if row['作業類型'] in ['產品生產', '滅菌釜---產品殺菌']:
                     return f"{row['實際生產數量(瓶)']} 瓶"
@@ -379,152 +494,152 @@ with tab_dashboard:
                     volume = row.get('殺菌後成品量(L)', "-")
                     return f"{volume} L" if volume != "-" else "無紀錄"
                 return "無"
-                
+
             df_chart['產出量'] = df_chart.apply(get_production_info, axis=1)
             df_chart['備註說明'] = df_chart['備註'].apply(lambda x: x if pd.notnull(x) and str(x).strip() != '' else '無')
             df_chart['設備稼動率'] = df_chart['設備稼動效率(%)'].astype(str)
             df_chart['產品產出率'] = df_chart['產品產出率(%)'].astype(str)
-            
-            def split_overlapping_blocks(df):
-                if df.empty: return df
-                interrupt_types = ALL_INTERRUPT_TYPES
-                base_blocks = df[~df['作業類型'].isin(interrupt_types)].to_dict('records')
-                interrupt_blocks = df[df['作業類型'].isin(interrupt_types)].to_dict('records')
+
+            def split_overlapping_blocks(df_in):
+                if df_in.empty:
+                    return df_in
+                base_blocks = df_in[~df_in['作業類型'].isin(ALL_INTERRUPT_TYPES)].to_dict('records')
+                interrupt_blocks = df_in[df_in['作業類型'].isin(ALL_INTERRUPT_TYPES)].to_dict('records')
                 new_records = []
-                
+
                 for base in base_blocks:
                     line = base['設備名稱']
                     start = base['Start']
                     end = base['Finish']
-                    
+
                     overlaps = [i for i in interrupt_blocks if i['設備名稱'] == line and i['Start'] < end and i['Finish'] > start]
                     overlaps.sort(key=lambda x: x['Start'])
-                    
+
                     current_start = start
                     for overlap in overlaps:
                         overlap_start = max(current_start, overlap['Start'])
                         overlap_end = min(end, overlap['Finish'])
-                        
+
                         if current_start < overlap_start:
                             segment = base.copy()
                             segment['Start'] = current_start
                             segment['Finish'] = overlap_start
                             new_records.append(segment)
                         current_start = max(current_start, overlap_end)
-                    
+
                     if current_start < end:
                         segment = base.copy()
                         segment['Start'] = current_start
                         segment['Finish'] = end
                         new_records.append(segment)
-                        
+
                 return pd.DataFrame(new_records + interrupt_blocks)
 
             df_chart_split = split_overlapping_blocks(df_chart)
 
             status_colors = {
-                '正常生產 / 殺菌': '#F8E71C', 
-                '設備蒸汽殺菌': '#F5A623',   
-                '設備CIP清洗': '#7ED321',   
-                '機台維修': '#D0021B',     
-                '換線作業停機 1837-946': '#BD10E0', 
-                '待料停機': '#9B9B9B',     
-                '中午用餐': '#4A90E2'      
+                '正常生產 / 殺菌': '#F8E71C',
+                '設備蒸汽殺菌': '#F5A623',
+                '設備CIP清洗': '#7ED321',
+                '機台維修': '#D0021B',
+                '換線作業停機 1837-946': '#BD10E0',
+                '待料停機': '#9B9B9B',
+                '中午用餐': '#4A90E2'
             }
 
             fig = px.timeline(
-                df_chart_split, 
-                x_start="Start", 
-                x_end="Finish", 
-                y="設備名稱", 
-                color="狀態分組",           
-                color_discrete_map=status_colors, 
-                text="顯示標籤", 
+                df_chart_split,
+                x_start="Start",
+                x_end="Finish",
+                y="設備名稱",
+                color="狀態分組",
+                color_discrete_map=status_colors,
+                text="顯示標籤",
                 hover_name="顯示標籤",
                 hover_data={
-                    "狀態分組": False,      
-                    "顯示標籤": False, 
+                    "狀態分組": False,
+                    "顯示標籤": False,
                     "Start": True,
                     "Finish": True,
                     "花費時間": True,
-                    "產出量": True,      
-                    "設備稼動率": True,  
-                    "產品產出率": True,  
-                    "備註說明": True, 
+                    "產出量": True,
+                    "設備稼動率": True,
+                    "產品產出率": True,
+                    "備註說明": True,
                     "設備名稱": False
                 },
-                title=f"{selected_date_str} 當日殺菌設備與生產線作業排程", 
-                height=480 
+                title=f"{selected_date_str} 當日殺菌設備與生產線作業排程",
+                height=480
             )
-            
+
             fig.update_yaxes(
                 categoryorder="array",
                 categoryarray=list(reversed(EQUIPMENT_ORDER)),
                 title_text="",
-                fixedrange=True,   
-                automargin=True    
-            ) 
-            
+                fixedrange=True,
+                automargin=True
+            )
+
             fig.update_xaxes(
                 title_text="",
-                tickformat="%H:%M:%S",  
-                dtick=3600000,       
+                tickformat="%H:%M:%S",
+                dtick=3600000,
                 tickangle=45,
-                fixedrange=True    
+                fixedrange=True
             )
-            
+
             fig.update_traces(
-                textposition='inside', 
+                textposition='inside',
                 insidetextanchor='middle',
                 marker_line_color='black',
                 marker_line_width=1.5
             )
-            
+
             fig.update_layout(
                 showlegend=True,
                 legend=dict(
                     orientation="h",
                     yanchor="top",
-                    y=-0.2, 
+                    y=-0.2,
                     xanchor="center",
                     x=0.5,
-                    title="" 
+                    title=""
                 ),
-                margin=dict(t=50, b=80, l=10, r=50), 
-                width=2200,      
-                dragmode=False   
+                margin=dict(t=50, b=80, l=10, r=50),
+                width=2200,
+                dragmode=False
             )
-            
+
             st.plotly_chart(fig, use_container_width=False, config={'displayModeBar': False})
-            
+
             # --- 系統自動化分析報告與各線稼動率看板 ---
             st.markdown(f"### 📊 {selected_date_str} 各產線整體效能與分析報告")
-            
+
             df_display['實際生產數量(瓶)'] = pd.to_numeric(df_display['實際生產數量(瓶)'], errors='coerce').fillna(0)
             df_display['實際花費時間(H)'] = pd.to_numeric(df_display['實際花費時間(H)'], errors='coerce').fillna(0)
             df_display['設備標準產能(瓶/H)'] = pd.to_numeric(df_display['設備標準產能(瓶/H)'], errors='coerce').fillna(0)
-            
+
             df_display['Start'] = pd.to_datetime(df_display['日期'].astype(str) + ' ' + df_display['開始時間'].astype(str))
             df_display['Finish'] = pd.to_datetime(df_display['日期'].astype(str) + ' ' + df_display['結束時間'].astype(str))
-            
+
             cols = st.columns(len(LINES))
             perf_dict = {}
-            
+
             for idx, line in enumerate(LINES):
                 with cols[idx]:
                     line_data = df_display[df_display['設備名稱'] == line]
                     prod_data = line_data[line_data['作業類型'].isin(['產品生產', '滅菌釜---產品殺菌'])]
-                    
+
                     if not prod_data.empty and prod_data['實際花費時間(H)'].sum() > 0:
                         first_start = prod_data['Start'].min()
                         last_finish = prod_data['Finish'].max()
                         total_span_hours = (last_finish - first_start).total_seconds() / 3600.0
-                        
+
                         total_prod_hours = prod_data['實際花費時間(H)'].sum()
                         theoretical_total = (prod_data['設備標準產能(瓶/H)'] * prod_data['實際花費時間(H)']).sum()
                         weighted_avg_capacity = theoretical_total / total_prod_hours
                         total_actual_bottles = prod_data['實際生產數量(瓶)'].sum()
-                        
+
                         if total_span_hours > 0 and weighted_avg_capacity > 0:
                             line_perf = (total_actual_bottles / (total_span_hours * weighted_avg_capacity)) * 100
                             perf_dict[line] = line_perf
@@ -533,51 +648,52 @@ with tab_dashboard:
                             st.metric(label=f"⚪ {line} 產線總稼動率", value="無法計算")
                     else:
                         st.metric(label=f"⚪ {line} 產線總稼動率", value="無生產紀錄")
-            
+
             st.markdown("**💡 系統自動分析摘要：**")
             if perf_dict:
                 best_line = max(perf_dict, key=perf_dict.get)
                 st.write(f"- 🏆 **本日表現最佳產線**：**{best_line}**，綜合稼動率達 **{perf_dict[best_line]:.1f}%**。")
-                
+
                 low_perf_lines = [line for line, perf in perf_dict.items() if perf < 80]
                 if low_perf_lines:
                     st.warning(f"- ⚠️ **效能偏低提醒**：產線 **{', '.join(low_perf_lines)}** 今日總稼動率低於 80%，建議檢視表格內的【異常備註】。")
                 else:
                     st.success("- ✨ **整體產能狀況良好**：今日有生產的產線，總稼動率均維持在 80% 以上。")
-                    
-            abnormal_df = df_display[df_display['作業類型'].isin(ABNORMAL_DOWNTIME_TYPES)]
+
+            abnormal_df = df_display[df_display['作業類型'].isin(ABNORMAL_DOWNTIME_TYPES)].copy()
             if not abnormal_df.empty:
                 abnormal_df['實際花費時間(H)'] = pd.to_numeric(abnormal_df['實際花費時間(H)'], errors='coerce').fillna(0)
                 total_abnormal_hours = abnormal_df['實際花費時間(H)'].sum()
                 st.error(f"- 🛠️ **停機與異常統計**：今日記錄到換線/維修/待料停機，共計佔用產線約 **{total_abnormal_hours:.1f} 小時**。")
             else:
                 st.write("- ✅ **停機與異常統計**：今日無記錄換線、機台維修或待料停機狀況。")
-                
+
             # --- 物料追蹤與差異分析 (調配 ➔ 殺菌 ➔ 充填) ---
             st.markdown("---")
             st.markdown("#### 💧 產品製程物料追蹤與損耗差異分析 (調配 ➔ 殺菌 ➔ 充填)")
-            
-            RAW_TO_FINAL_MAP = dict()
-            RAW_TO_FINAL_MAP["台牧-生乳---殺菌"] = ["雲乳-純濃鮮乳", "台牧-茶の魔手專用", "台牧-六甲田莊鮮乳"]
-            RAW_TO_FINAL_MAP["台牧-A2β生乳---殺菌"] = ["台牧-六甲田莊極選A2β鮮乳"]
-            RAW_TO_FINAL_MAP["英泉-全脂牛乳---殺菌"] = ["英泉-全脂牛乳 1837", "英泉-全脂牛乳 946"]
-            RAW_TO_FINAL_MAP["AGV-梅子番茄---殺菌"] = ["AGV-鮮採梅番茄900", "AGV-梅子番茄400"]
-            RAW_TO_FINAL_MAP["元初-高蛋白濃豆乳---殺菌"] = ["元初-高蛋白濃豆乳 900", "元初-高蛋白濃豆乳 400"]
-            RAW_TO_FINAL_MAP["久津-波蜜鮮採果園紅心芭樂綜合果汁---殺菌"] = ["久津-波蜜鮮採果園紅心芭樂綜合果汁 TR900", "久津-波蜜鮮採果園紅心芭樂綜合果汁 TR400"]
-            
+
+            RAW_TO_FINAL_MAP = {
+                "台牧-生乳---殺菌": ["雲乳-純濃鮮乳", "台牧-茶の魔手專用", "台牧-六甲田莊鮮乳"],
+                "台牧-A2β生乳---殺菌": ["台牧-六甲田莊極選A2β鮮乳"],
+                "英泉-全脂牛乳---殺菌": ["英泉-全脂牛乳 1837", "英泉-全脂牛乳 946"],
+                "AGV-梅子番茄---殺菌": ["AGV-鮮採梅番茄900", "AGV-梅子番茄400"],
+                "元初-高蛋白濃豆乳---殺菌": ["元初-高蛋白濃豆乳 900", "元初-高蛋白濃豆乳 400"],
+                "久津-波蜜鮮採果園紅心芭樂綜合果汁---殺菌": ["久津-波蜜鮮採果園紅心芭樂綜合果汁 TR900", "久津-波蜜鮮採果園紅心芭樂綜合果汁 TR400"],
+            }
+
             FINAL_TO_RAW_MAP = {}
             for raw, finals in RAW_TO_FINAL_MAP.items():
                 for f in finals:
                     FINAL_TO_RAW_MAP[f] = raw
-                    
+
             prod_records = df_display[df_display['作業類型'].isin(['產品生產', '產品殺菌作業', '滅菌釜---產品殺菌'])]
-            
+
             unique_raw_groups = set()
             for p in prod_records['產品名稱'].unique():
                 if str(p).strip() != "" and "非" not in str(p):
                     group_name = FINAL_TO_RAW_MAP.get(p, p)
                     unique_raw_groups.add(group_name)
-            
+
             if unique_raw_groups:
                 for group_name in unique_raw_groups:
                     if group_name in RAW_TO_FINAL_MAP:
@@ -588,49 +704,49 @@ with tab_dashboard:
                         target_ster_names = [group_name]
                         target_prod_names = [group_name]
                         display_title = group_name
-                    
-                    line_data = df_display[(df_display['設備類別'] == '生產線') & 
-                                           (df_display['作業類型'].isin(['產品生產', '滅菌釜---產品殺菌'])) & 
+
+                    line_data = df_display[(df_display['設備類別'] == '生產線') &
+                                           (df_display['作業類型'].isin(['產品生產', '滅菌釜---產品殺菌'])) &
                                            (df_display['產品名稱'].isin(target_prod_names))].copy()
-                    
+
                     line_data['調配(生產)噸數(T)'] = pd.to_numeric(line_data['調配(生產)噸數(T)'], errors='coerce').fillna(0)
                     line_data['實際生產數量(瓶)'] = pd.to_numeric(line_data['實際生產數量(瓶)'], errors='coerce').fillna(0)
                     line_data['單瓶容量(ml/g)'] = pd.to_numeric(line_data['單瓶容量(ml/g)'], errors='coerce').fillna(0)
-                    
+
                     total_batch_L = line_data['調配(生產)噸數(T)'].sum() * 1000
                     total_output_L = (line_data['實際生產數量(瓶)'] * line_data['單瓶容量(ml/g)']).sum() / 1000.0
-                    
-                    ster_data = df_display[(df_display['設備類別'] == '殺菌機') & 
-                                           (df_display['作業類型'] == '產品殺菌作業') & 
+
+                    ster_data = df_display[(df_display['設備類別'] == '殺菌機') &
+                                           (df_display['作業類型'] == '產品殺菌作業') &
                                            (df_display['產品名稱'].isin(target_ster_names))].copy()
-                                           
+
                     ster_data['殺菌後成品量(L)'] = pd.to_numeric(ster_data['殺菌後成品量(L)'], errors='coerce').fillna(0)
                     total_sterilized_L = ster_data['殺菌後成品量(L)'].sum()
-                    
+
                     if total_batch_L > 0 or total_sterilized_L > 0 or total_output_L > 0:
                         st.markdown(f"**📦 製程物料：{display_title}**")
                         col1, col2, col3 = st.columns(3)
-                        
+
                         diff_batch_ster = total_sterilized_L - total_batch_L
                         diff_ster_out = total_output_L - total_sterilized_L
-                        
+
                         with col1:
                             st.metric(label="1. 原料調配總量", value=f"{total_batch_L:,.1f} L")
                         with col2:
                             st.metric(
-                                label="2. 殺菌機總產出量", 
-                                value=f"{total_sterilized_L:,.1f} L", 
+                                label="2. 殺菌機總產出量",
+                                value=f"{total_sterilized_L:,.1f} L",
                                 delta=f"{diff_batch_ster:,.1f} L (與調配差異)",
                                 delta_color="normal"
                             )
                         with col3:
                             st.metric(
-                                label="3. 產線實際充填量", 
-                                value=f"{total_output_L:,.1f} L", 
+                                label="3. 產線實際充填量",
+                                value=f"{total_output_L:,.1f} L",
                                 delta=f"{diff_ster_out:,.1f} L (與殺菌差異)",
                                 delta_color="normal"
                             )
-                        st.write("") 
+                        st.write("")
             else:
                 st.info("今日尚無完整的產品生產與殺菌紀錄可供追蹤比對。")
 
@@ -680,6 +796,10 @@ with tab_edit:
             target_row = record_options[selected_label]
             sheet_row_num = int(target_row['_sheet_row'])
             k = f"edit_{sheet_row_num}"
+            row_sig = (
+                f"{sheet_row_num}|{target_row['日期']}|{target_row['開始時間']}|{target_row['結束時間']}|"
+                f"{target_row['設備名稱']}|{target_row['產品名稱']}|{target_row['單瓶容量(ml/g)']}"
+            )
 
             st.markdown("---")
             st.subheader(f"正在編輯：試算表第 {sheet_row_num} 列")
@@ -752,12 +872,28 @@ with tab_edit:
 
                 is_edit_prod = (edit_task_type in ["產品生產", "滅菌釜---產品殺菌"])
 
+                w_key = f"{k}_weight"
+                p_key = f"{k}_line_prod"
+                sig_key = f"{k}_sig"
+
                 if is_edit_prod:
+                    # 載入既有紀錄時保留原容量；僅在使用者改選其他產品時才自動帶入新容量
+                    if st.session_state.get(sig_key) != row_sig or w_key not in st.session_state:
+                        st.session_state[sig_key] = row_sig
+                        orig_w = parse_int_safe(target_row['單瓶容量(ml/g)'], -1)
+                        st.session_state[w_key] = orig_w if orig_w >= 0 else 946
+
                     prod_list = PRODUCTS.copy()
                     if target_row['產品名稱'] not in prod_list and "非" not in str(target_row['產品名稱']):
                         prod_list.append(str(target_row['產品名稱']))
                     prod_idx = prod_list.index(target_row['產品名稱']) if target_row['產品名稱'] in prod_list else 0
-                    edit_selected_product = st.selectbox("產品名稱", prod_list, index=prod_idx, key=f"{k}_line_prod")
+                    edit_selected_product = st.selectbox(
+                        "產品名稱",
+                        prod_list,
+                        index=prod_idx,
+                        key=p_key,
+                        on_change=make_product_capacity_callback(p_key, w_key)
+                    )
                 else:
                     edit_selected_product = "-- (非生產作業) --"
 
@@ -776,16 +912,43 @@ with tab_edit:
                         )
                     with col4:
                         edit_bottle_weight = st.number_input(
-                            "單瓶容量/重量 (ml/g)", min_value=0,
-                            value=parse_int_safe(target_row['單瓶容量(ml/g)'], 946), step=1, key=f"{k}_weight"
+                            "單瓶容量/重量 (ml/g)",
+                            min_value=0,
+                            step=1,
+                            key=w_key,
+                            help="載入時保留原存容量；改選其他產品會自動偵測常見容量，亦可手動微調。"
                         )
 
                     col5, col6 = st.columns(2)
                     with col5:
-                        edit_standard_rate = st.number_input(
-                            "設備標準產能 (瓶/H)", min_value=1,
-                            value=max(1, parse_int_safe(target_row['設備標準產能(瓶/H)'], 6000)), step=100, key=f"{k}_rate"
-                        )
+                        orig_rate_val = parse_int_safe(target_row['設備標準產能(瓶/H)'], 0)
+                        if edit_task_type == "產品生產":
+                            fixed_rate = get_fixed_line_rate(edit_selected_equip, edit_bottle_weight)
+                            if fixed_rate is not None:
+                                st.number_input(
+                                    "設備標準產能 (瓶/H) 🔒",
+                                    value=int(fixed_rate),
+                                    disabled=True,
+                                    key=f"{k}_rate_locked_{edit_selected_equip}_{fixed_rate}"
+                                )
+                                edit_standard_rate = int(fixed_rate)
+                            else:
+                                default_pe_rate = max(1, orig_rate_val if orig_rate_val > 0 else 4200)
+                                edit_standard_rate = st.number_input(
+                                    "設備標準產能 (瓶/H)（PE 非 1837/946，已解鎖）",
+                                    min_value=1,
+                                    value=default_pe_rate,
+                                    step=100,
+                                    key=f"{k}_rate_pe_manual"
+                                )
+                        else:
+                            edit_standard_rate = st.number_input(
+                                "設備標準產能 (瓶/H)",
+                                min_value=1,
+                                value=max(1, orig_rate_val if orig_rate_val > 0 else 6000),
+                                step=100,
+                                key=f"{k}_rate_retort"
+                            )
                     with col6:
                         edit_batch_tons = st.number_input(
                             "調配(生產)噸數 (T)", min_value=0.0,
@@ -868,11 +1031,40 @@ with tab_monthly:
             key="monthly_sel_month"
         )
 
+    # 4 條產線共用之月有效工時參數（支援小數）
+    p_col1, p_col2, p_col3, p_col4 = st.columns([1, 1, 1, 2])
+    with p_col1:
+        work_days = st.number_input(
+            "可生產天數 (天)", min_value=0.5, value=26.0, step=0.5, format="%.1f", key="monthly_work_days"
+        )
+    with p_col2:
+        hours_per_day = st.number_input(
+            "每日時數 (H)", min_value=0.5, value=8.0, step=0.5, format="%.1f", key="monthly_hours_per_day"
+        )
+    with p_col3:
+        util_factor_pct = st.number_input(
+            "設備利用率 (%)", min_value=1.0, max_value=100.0, value=85.0, step=0.5, format="%.1f", key="monthly_util_factor"
+        )
+
+    effective_month_hours = work_days * hours_per_day * (util_factor_pct / 100.0)
+    eff_h_str = fmt_num(effective_month_hours, 2)
+
+    with p_col4:
+        st.markdown(
+            f"<div style='padding-top: 28px; font-size: 15px;'>"
+            f"👉 <b>月有效工時：{eff_h_str} H</b>"
+            f"（{fmt_num(work_days, 1)} 天 × {fmt_num(hours_per_day, 1)} H × {fmt_num(util_factor_pct, 1)}%）"
+            f"</div>",
+            unsafe_allow_html=True
+        )
+
     ym_str = f"{sel_year}-{sel_month:02d}"
     st.caption(
-        "計算口徑：產線僅計入「產品生產」（排除滅菌釜），並自動扣除同設備同日重疊之停機／清洗／換線／用餐時段；"
-        "稼動率與產出率皆採「總量加權」計算（調配噸數為 0 或空白之批次不計入產出率）；"
-        "殺菌機比照扣除重疊時段並依流速 (L/H) 重新計算處理量。"
+        "計算口徑：固定標準產能 TR/G7・TR/7・PP 為 6,000 瓶/H；PE 為 1837=3,000 瓶/H、946=4,200 瓶/H（其他容量沿用原填產能）。"
+        "產線僅計入「產品生產」（排除滅菌釜），自動扣除同設備同日重疊之停機／清洗／換線／用餐時段。"
+        "「各產線月度稼動率」採標準工時換算（總標準工時 ÷ 月有效工時 × 100%，不上限截斷）；"
+        "「各品項設備稼動率」為 總瓶數 ÷ (淨生產時數 × 新標準產能)；產出率排除調配噸數為 0 或空白之批次。"
+        "（本頁強制套用新標準產能試算，不會覆寫 Google 試算表既有舊資料。）"
     )
 
     if df_src.empty or '日期' not in df_src.columns:
@@ -921,10 +1113,10 @@ with tab_monthly:
                     interrupt_map.setdefault((r['設備名稱'], r['_date_str']), []).append((r['_start_dt'], r['_end_dt']))
 
             # --------------------------------------------------
-            # 一、各產線當月總稼動率
+            # 一、各產線當月總稼動率（標準工時換算）
             # --------------------------------------------------
             st.markdown("---")
-            st.subheader(f"一、 {ym_str} 各產線當月總稼動率（僅計實際生產時數）")
+            st.subheader(f"一、 {ym_str} 各產線當月總稼動率（標準工時換算）")
 
             prod_df = df_m[(df_m['設備類別'] == '生產線') & (df_m['作業類型'] == '產品生產')].copy()
             if not prod_df.empty:
@@ -932,7 +1124,15 @@ with tab_monthly:
                     lambda r: calc_net_hours(r['_start_dt'], r['_end_dt'], interrupt_map.get((r['設備名稱'], r['_date_str']), [])),
                     axis=1
                 )
-                prod_df['_theo_bottles'] = prod_df['_net_hours'] * prod_df['_rate']
+                prod_df['_std_rate'] = prod_df.apply(
+                    lambda r: resolve_monthly_std_rate(r['設備名稱'], r['_weight'], r['產品名稱'], r['_rate']),
+                    axis=1
+                )
+                prod_df['_std_hours'] = prod_df.apply(
+                    lambda r: (r['_bottles'] / r['_std_rate']) if r['_std_rate'] > 0 else 0.0,
+                    axis=1
+                )
+                prod_df['_theo_bottles'] = prod_df['_net_hours'] * prod_df['_std_rate']
                 prod_df['_filled_tons'] = (prod_df['_bottles'] * prod_df['_weight']) / 1_000_000.0
 
             line_summary_rows = []
@@ -942,25 +1142,32 @@ with tab_monthly:
                 batches = len(g)
                 net_h = g['_net_hours'].sum() if not g.empty else 0.0
                 bottles = int(round(g['_bottles'].sum())) if not g.empty else 0
-                theo = int(round(g['_theo_bottles'].sum())) if not g.empty else 0
-                util = round((bottles / theo) * 100, 1) if theo > 0 else None
+                std_h = g['_std_hours'].sum() if not g.empty else 0.0
+
+                if line in FIXED_LINE_RATES:
+                    theo_month_str = f"{int(round(FIXED_LINE_RATES[line] * effective_month_hours)):,}"
+                else:
+                    theo_month_str = "雙規格(依工時)"
+
+                util = round((std_h / effective_month_hours) * 100, 1) if (effective_month_hours > 0 and batches > 0) else None
 
                 line_summary_rows.append({
                     '產線': line,
                     '生產批數': batches,
                     '實際生產時數(H)': round(net_h, 2),
                     '總生產瓶數': bottles,
-                    '總理論產出瓶數': theo,
+                    '總理論產出瓶數': theo_month_str,
+                    '總標準工時(H)': round(std_h, 2),
+                    '月有效工時(H)': round(effective_month_hours, 2),
                     '月度稼動率(%)': util
                 })
 
                 with line_cols[idx]:
                     if util is not None:
-                        icon = "🟢" if util >= 80 else "🔴"
                         st.metric(
-                            label=f"{icon} {line} 產線",
+                            label=f"🏭 {line} 產線",
                             value=f"{util:.1f}%",
-                            delta=f"淨生產 {net_h:.2f} H ｜ {bottles:,} 瓶",
+                            delta=f"標準工時 {std_h:.2f} H / {eff_h_str} H",
                             delta_color="off"
                         )
                     else:
@@ -969,24 +1176,48 @@ with tab_monthly:
             df_line_summary = pd.DataFrame(line_summary_rows)
             df_line_chart = df_line_summary.dropna(subset=['月度稼動率(%)']).copy()
             if not df_line_chart.empty:
-                df_line_chart['達標狀態'] = df_line_chart['月度稼動率(%)'].apply(lambda v: '達標 (≥80%)' if v >= 80 else '未達標 (<80%)')
                 fig_line = px.bar(
                     df_line_chart,
                     x='產線',
                     y='月度稼動率(%)',
-                    color='達標狀態',
-                    color_discrete_map={'達標 (≥80%)': '#2ECC71', '未達標 (<80%)': '#E74C3C'},
+                    color='產線',
+                    color_discrete_map=LINE_COLORS,
                     text='月度稼動率(%)',
                     title=f"{ym_str} 各產線月度稼動率對比 (%)",
                     height=340
                 )
                 fig_line.update_traces(texttemplate='%{text:.1f}%', textposition='outside')
-                fig_line.add_hline(y=80, line_dash="dash", line_color="#C0392B", annotation_text="基準線 80%", annotation_position="top right")
-                fig_line.update_yaxes(range=[0, max(105, df_line_chart['月度稼動率(%)'].max() + 12)])
-                fig_line.update_layout(legend_title_text="", margin=dict(t=50, b=30))
+                fig_line.update_yaxes(range=[0, max(105, df_line_chart['月度稼動率(%)'].max() * 1.18 + 5)])
+                fig_line.update_layout(showlegend=False, margin=dict(t=50, b=30))
                 st.plotly_chart(fig_line, use_container_width=True)
 
             st.dataframe(df_line_summary, use_container_width=True, hide_index=True)
+
+            # PE 線雙規格拆解提示（僅顯示於畫面，不寫入 CSV）
+            if not prod_df.empty:
+                pe_g = prod_df[prod_df['設備名稱'] == 'PE'].copy()
+                if not pe_g.empty:
+                    pe_g['_pe_spec'] = pe_g.apply(lambda r: get_pe_spec(r['_weight'], r['產品名稱']), axis=1)
+                    b_1837 = int(round(pe_g[pe_g['_pe_spec'] == '1837']['_bottles'].sum()))
+                    h_1837 = pe_g[pe_g['_pe_spec'] == '1837']['_std_hours'].sum()
+                    b_946 = int(round(pe_g[pe_g['_pe_spec'] == '946']['_bottles'].sum()))
+                    h_946 = pe_g[pe_g['_pe_spec'] == '946']['_std_hours'].sum()
+                    b_oth = int(round(pe_g[pe_g['_pe_spec'] == '其他']['_bottles'].sum()))
+                    h_oth = pe_g[pe_g['_pe_spec'] == '其他']['_std_hours'].sum()
+                    pe_tot_h = h_1837 + h_946 + h_oth
+                    pe_util = (pe_tot_h / effective_month_hours * 100) if effective_month_hours > 0 else 0.0
+
+                    parts = [
+                        f"1837 產 {b_1837:,} 瓶 ÷ 3,000 = {h_1837:.2f} H",
+                        f"946 產 {b_946:,} 瓶 ÷ 4,200 = {h_946:.2f} H"
+                    ]
+                    if b_oth > 0 or h_oth > 0:
+                        parts.append(f"其他容量 產 {b_oth:,} 瓶 = {h_oth:.2f} H")
+                    st.info(
+                        f"**PE 拆解：** {' ＋ '.join(parts)} ＝ 合計 **{pe_tot_h:.2f} H**"
+                        f"（÷ {eff_h_str} H ＝ **{pe_util:.1f}%**）"
+                    )
+
             st.download_button(
                 label="⬇️ 下載：各產線月度稼動率 (CSV)",
                 data=df_to_csv_bytes(df_line_summary),
@@ -1062,48 +1293,40 @@ with tab_monthly:
                     if not df_items_view.empty:
                         df_items_view['標籤'] = df_items_view['產線'] + " ｜ " + df_items_view['產品名稱']
 
-                        # 稼動率橫向長條圖
+                        # 稼動率橫向長條圖（單一藍色，無基準線）
                         df_u = df_items_view.dropna(subset=['設備稼動率(%)']).copy()
                         if not df_u.empty:
-                            df_u['達標'] = df_u['設備稼動率(%)'].apply(lambda v: '≥80%' if v >= 80 else '<80%')
                             fig_iu = px.bar(
                                 df_u,
                                 x='設備稼動率(%)',
                                 y='標籤',
                                 orientation='h',
-                                color='達標',
-                                color_discrete_map={'≥80%': '#2ECC71', '<80%': '#E74C3C'},
                                 text='設備稼動率(%)',
                                 title=f"{ym_str} 各品項設備稼動率 (%)",
                                 height=max(320, len(df_u) * 32 + 90)
                             )
-                            fig_iu.update_traces(texttemplate='%{text:.1f}%', textposition='outside')
-                            fig_iu.add_vline(x=80, line_dash="dash", line_color="#C0392B", annotation_text="基準線 80%", annotation_position="top")
+                            fig_iu.update_traces(texttemplate='%{text:.1f}%', textposition='outside', marker_color='#3498DB')
                             fig_iu.update_yaxes(autorange="reversed", title_text="")
-                            fig_iu.update_xaxes(range=[0, max(105, df_u['設備稼動率(%)'].max() + 12)])
-                            fig_iu.update_layout(legend_title_text="", margin=dict(t=50, b=30, l=10, r=40))
+                            fig_iu.update_xaxes(range=[0, max(105, df_u['設備稼動率(%)'].max() * 1.18 + 5)])
+                            fig_iu.update_layout(margin=dict(t=50, b=30, l=10, r=40))
                             st.plotly_chart(fig_iu, use_container_width=True)
 
-                        # 產出率橫向長條圖
+                        # 產出率橫向長條圖（單一青綠色，無基準線）
                         df_y = df_items_view.dropna(subset=['產品產出率(%)']).copy()
                         if not df_y.empty:
-                            df_y['達標'] = df_y['產品產出率(%)'].apply(lambda v: '≥95%' if v >= 95 else '<95%')
                             fig_iy = px.bar(
                                 df_y,
                                 x='產品產出率(%)',
                                 y='標籤',
                                 orientation='h',
-                                color='達標',
-                                color_discrete_map={'≥95%': '#3498DB', '<95%': '#E67E22'},
                                 text='產品產出率(%)',
                                 title=f"{ym_str} 各品項產品產出率 (%)",
                                 height=max(320, len(df_y) * 32 + 90)
                             )
-                            fig_iy.update_traces(texttemplate='%{text:.1f}%', textposition='outside')
-                            fig_iy.add_vline(x=95, line_dash="dash", line_color="#D35400", annotation_text="基準線 95%", annotation_position="top")
+                            fig_iy.update_traces(texttemplate='%{text:.1f}%', textposition='outside', marker_color='#26A69A')
                             fig_iy.update_yaxes(autorange="reversed", title_text="")
-                            fig_iy.update_xaxes(range=[0, max(105, df_y['產品產出率(%)'].max() + 12)])
-                            fig_iy.update_layout(legend_title_text="", margin=dict(t=50, b=30, l=10, r=40))
+                            fig_iy.update_xaxes(range=[0, max(105, df_y['產品產出率(%)'].max() * 1.18 + 5)])
+                            fig_iy.update_layout(margin=dict(t=50, b=30, l=10, r=40))
                             st.plotly_chart(fig_iy, use_container_width=True)
 
             # --------------------------------------------------
@@ -1148,8 +1371,8 @@ with tab_monthly:
             with dt_col1:
                 st.markdown("**🏭 生產線（4 條產線合計）**")
                 m1, m2 = st.columns(2)
-                m1.metric("🔴 異常停機", f"{l_abn_h:.2f} H", delta=f"{l_abn_c} 次", delta_color="off")
-                m2.metric("🔵 計畫性清洗／用餐", f"{l_pln_h:.2f} H", delta=f"{l_pln_c} 次", delta_color="off")
+                m1.metric("異常停機", f"{l_abn_h:.2f} H", delta=f"{l_abn_c} 次", delta_color="off")
+                m2.metric("計畫性清洗／用餐", f"{l_pln_h:.2f} H", delta=f"{l_pln_c} 次", delta_color="off")
                 st.dataframe(df_dt_line, use_container_width=True, hide_index=True)
                 st.download_button(
                     label="⬇️ 下載：生產線停機統計 (CSV)",
@@ -1162,8 +1385,8 @@ with tab_monthly:
             with dt_col2:
                 st.markdown("**🌡️ 殺菌機（3 台殺菌機合計）**")
                 m3, m4 = st.columns(2)
-                m3.metric("🔴 異常停機", f"{s_abn_h:.2f} H", delta=f"{s_abn_c} 次", delta_color="off")
-                m4.metric("🔵 計畫性清洗／用餐", f"{s_pln_h:.2f} H", delta=f"{s_pln_c} 次", delta_color="off")
+                m3.metric("異常停機", f"{s_abn_h:.2f} H", delta=f"{s_abn_c} 次", delta_color="off")
+                m4.metric("計畫性清洗／用餐", f"{s_pln_h:.2f} H", delta=f"{s_pln_c} 次", delta_color="off")
                 st.dataframe(df_dt_ster, use_container_width=True, hide_index=True)
                 st.download_button(
                     label="⬇️ 下載：殺菌機停機統計 (CSV)",
